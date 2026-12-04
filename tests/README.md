@@ -24,3 +24,12 @@ Invoke-Pester ./tests/Logger.Tests.ps1
   CLIs. Mock those boundaries with `Mock`.
 - Import the module once in a `BeforeAll` block from the manifest so the prefixed
   command names resolve exactly as a consumer would see them.
+
+## Shared cases
+
+`tests/shared` holds cases the ldo CLI's tests run too, so the two agree exactly rather than
+roughly: reading and repairing JSON (`json.json`), field paths (`paths.json`), merging
+(`merge.json`) and writing YAML (`yaml.json`). They are copied from ldo-cli's
+`tests/fakes/shared`, which is where they change; copy them here again after a change, and never
+edit them only here.
+

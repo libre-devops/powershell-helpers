@@ -58,103 +58,242 @@ function ConvertFrom-LdoYaml {
     return ConvertFrom-Yaml -Yaml $raw
 }
 
-function Test-LdoYamlPlainScalar {
-    # Internal: whether a string can be emitted unquoted in YAML without changing meaning.
-    param([string]$Value)
+class LdoYamlWriter {
+    # JSON-shaped data as YAML: the twin of the ldo CLI's core.yaml_text (libre-devops/ldo-cli),
+    # by the shared cases in tests/shared/yaml.json. A string is left plain only when no YAML
+    # reader could take it for anything else: yes, no, null, 1.0, 12:30, 2026-09-24 and a: b are
+    # all quoted, as JSON strings, which YAML 1.1 readers (PyYAML, Ansible) and YAML 1.2 readers
+    # (yq, Terraform) both read back as written. A multi-line string is a literal block whose
+    # chomping keeps its ending exactly: |- for none, | for one line break, |+ for more.
 
-    if ($null -eq $Value -or $Value.Length -eq 0) { return $false }
-    if ($Value -ne $Value.Trim()) { return $false }
-    if ($Value -match '[\x00-\x1f]') { return $false }
-    # Reserved words and things a YAML parser would retype.
-    if ($Value -match '^(?i)(true|false|null|~|yes|no|on|off)$') { return $false }
-    if ($Value -match '^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$') { return $false }
-    # Leading characters and substrings with YAML syntax meaning.
-    if ($Value -match '^[\-?:,\[\]{}#&*!|>''"%@` ]') { return $false }
-    if ($Value -match '(:\s)|(:$)|(\s#)') { return $false }
-    return $true
-}
+    # Plain only when it starts with a letter or underscore and holds nothing YAML reads
+    # specially; single spaces between words are fine. [\p{L}\p{N}_] is Python's \w.
+    static [regex]$Plain = [regex]::new('\A[A-Za-z_][\p{L}\p{N}_.\-/+@]*(?: [\p{L}\p{N}_.\-/+@]+)*\z')
+    # Words YAML 1.1 or 1.2 readers take for booleans or null, in any case.
+    static [string[]]$Words = @('true', 'false', 'yes', 'no', 'on', 'off', 'y', 'n', 'null', 'none', 'nan', 'inf')
+    # What a JSON string escapes: controls, the quote and the backslash.
+    static [regex]$JsonEscape = [regex]::new('[\x00-\x1f"\\]')
+    # What YAML will not take as it is inside a quoted string: C1 controls (U+0085 is a line
+    # break to YAML), the line and paragraph separators, non-characters, and a surrogate that is
+    # not half of a pair.
+    static [regex]$Unprintable = [regex]::new('[\x7f-\x9f\u2028\u2029\ufeff\ufffe\uffff]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]')
+    # What makes a string unsafe for a literal block: controls other than tab.
+    static [regex]$Control = [regex]::new('[\x00-\x08\x0b-\x1f\x7f\u0085\u2028\u2029\ufeff]')
 
-function Format-LdoYamlScalar {
-    # Internal: renders a single-line scalar, quoting only when required.
-    param($Value)
+    [int]$Indent
+    [int]$Depth
 
-    if ($null -eq $Value) { return 'null' }
-    if ($Value -is [bool]) { return $Value.ToString().ToLowerInvariant() }
-    if ($Value -is [int] -or $Value -is [long] -or $Value -is [double] -or $Value -is [decimal]) {
-        return [string]([System.Convert]::ToString($Value, [System.Globalization.CultureInfo]::InvariantCulture))
-    }
-    $s = [string]$Value
-    if (Test-LdoYamlPlainScalar -Value $s) { return $s }
-    $escaped = $s.Replace('\', '\\').Replace('"', '\"')
-    return "`"$escaped`""
-}
-
-function ConvertTo-LdoYamlNode {
-    # Internal: renders a value as either an inline scalar, a block scalar, or nested lines.
-    param($Value, [int]$Level, [int]$Depth)
-
-    if ($Depth -le 0) { throw 'ConvertTo-LdoYaml: maximum depth exceeded (is the object cyclic?).' }
-    $pad = '  ' * $Level
-
-    # Multiline strings become literal block scalars, the analyst friendly shape for KQL.
-    if ($Value -is [string] -and $Value.Contains("`n")) {
-        $body = foreach ($line in ($Value.Replace("`r`n", "`n").TrimEnd("`n") -split "`n")) {
-            if ($line.Length -gt 0) { "$pad$line" } else { '' }
-        }
-        return [pscustomobject]@{ Kind = 'block'; Lines = @($body) }
+    LdoYamlWriter([int]$indent, [int]$depth) {
+        $this.Indent = [Math]::Max($indent, 1)
+        $this.Depth = $depth
     }
 
-    if ($null -eq $Value -or $Value -is [string] -or $Value -is [bool] -or $Value.GetType().IsPrimitive -or
-        $Value -is [decimal] -or $Value -is [datetime]) {
-        return [pscustomobject]@{ Kind = 'inline'; Text = (Format-LdoYamlScalar -Value $Value) }
+    # The value as a YAML document, ending in a line break (a | block last in the document keeps
+    # its own final line break only when the document ends with one).
+    [string] Render([object]$value) {
+        return ($this.Lines($value, 0, $this.Depth) -join "`n") + "`n"
     }
 
-    # Mappings: hashtables and ordered dictionaries keep their enumeration order; PSCustomObjects
-    # keep property order, so [ordered] input round trips deterministically. Entries build with
-    # the unary comma append because a single iteration foreach unwraps its only output, which
-    # would mangle one key maps.
-    if ($Value -is [System.Collections.IDictionary] -or $Value -is [pscustomobject]) {
-        $entries = @()
-        if ($Value -is [System.Collections.IDictionary]) {
-            foreach ($k in $Value.Keys) { $entries += , @([string]$k, $Value[$k]) }
-        }
-        else {
-            foreach ($p in $Value.PSObject.Properties) { $entries += , @($p.Name, $p.Value) }
-        }
-        if ($entries.Count -eq 0) { return [pscustomobject]@{ Kind = 'inline'; Text = '{}' } }
-
-        $lines = foreach ($e in $entries) {
-            $key = Format-LdoYamlScalar -Value $e[0]
-            $node = ConvertTo-LdoYamlNode -Value $e[1] -Level ($Level + 1) -Depth ($Depth - 1)
-            switch ($node.Kind) {
-                'inline' { "$pad${key}: $($node.Text)" }
-                'block' { @("$pad${key}: |") + $node.Lines }
-                'nested' { @("$pad${key}:") + $node.Lines }
+    # The lines for a value standing alone, at level spaces.
+    [string[]] Lines([object]$value, [int]$level, [int]$depth) {
+        if ($depth -le 0) { throw 'ConvertTo-LdoYaml: maximum depth exceeded (is the object cyclic?).' }
+        $pad = ' ' * $level
+        $lines = [System.Collections.Generic.List[string]]::new()
+        $entries = [LdoYamlWriter]::Entries($value)
+        if ($null -ne $entries -and $entries.Count -gt 0) {
+            foreach ($entry in $entries) {
+                $head = $pad + [LdoYamlWriter]::String([string]$entry[0]) + ':'
+                $lines.AddRange($this.Entry($head, $entry[1], $level, $depth))
             }
+            return $lines.ToArray()
         }
-        return [pscustomobject]@{ Kind = 'nested'; Lines = @($lines) }
+        $items = [LdoYamlWriter]::Items($value)
+        if ($null -ne $items -and $items.Count -gt 0) {
+            foreach ($item in $items) { $lines.AddRange($this.Item($item, $level, $depth)) }
+            return $lines.ToArray()
+        }
+        $scalar = $this.Scalar($value)
+        $lines.Add($pad + $scalar[0])
+        $lines.AddRange([LdoYamlWriter]::Indented($scalar, $level + $this.Indent))
+        return $lines.ToArray()
     }
 
-    if ($Value -is [System.Collections.IEnumerable]) {
-        $items = @($Value)
-        if ($items.Count -eq 0) { return [pscustomobject]@{ Kind = 'inline'; Text = '[]' } }
-        $childPad = '  ' * ($Level + 1)
-        $lines = foreach ($item in $items) {
-            $node = ConvertTo-LdoYamlNode -Value $item -Level ($Level + 1) -Depth ($Depth - 1)
-            switch ($node.Kind) {
-                'inline' { "$pad- $($node.Text)" }
-                'block' { @("$pad- |") + $node.Lines }
-                'nested' {
-                    # Fold the first nested line onto the dash so maps in sequences read naturally.
-                    $nested = @($node.Lines)
-                    @("$pad- " + $nested[0].Substring($childPad.Length)) + @($nested | Select-Object -Skip 1)
+    # key: followed by its value, on the same line or nested below it.
+    [string[]] Entry([string]$head, [object]$value, [int]$level, [int]$depth) {
+        $lines = [System.Collections.Generic.List[string]]::new()
+        if ([LdoYamlWriter]::Nests($value)) {
+            $lines.Add($head)
+            $lines.AddRange($this.Lines($value, $level + $this.Indent, $depth - 1))
+            return $lines.ToArray()
+        }
+        $scalar = $this.Scalar($value)
+        $lines.Add("$head $($scalar[0])")
+        $lines.AddRange([LdoYamlWriter]::Indented($scalar, $level + $this.Indent))
+        return $lines.ToArray()
+    }
+
+    # - followed by a list item; a nested object or list starts on the same line.
+    [string[]] Item([object]$value, [int]$level, [int]$depth) {
+        $dash = (' ' * $level) + '-'
+        $lines = [System.Collections.Generic.List[string]]::new()
+        if ([LdoYamlWriter]::Nests($value)) {
+            $inner = $this.Lines($value, $level + 2, $depth - 1)
+            $lines.Add($dash + ' ' + $inner[0].TrimStart(' '))
+            for ($i = 1; $i -lt $inner.Count; $i++) { $lines.Add($inner[$i]) }
+            return $lines.ToArray()
+        }
+        $scalar = $this.Scalar($value)
+        $lines.Add("$dash $($scalar[0])")
+        $lines.AddRange([LdoYamlWriter]::Indented($scalar, $level + 2))
+        return $lines.ToArray()
+    }
+
+    # A block's lines (all but the first of a scalar's) at level spaces; blank ones stay empty.
+    static [string[]] Indented([string[]]$scalar, [int]$level) {
+        $lines = [System.Collections.Generic.List[string]]::new()
+        for ($i = 1; $i -lt $scalar.Count; $i++) {
+            if ($scalar[$i].Length -gt 0) { $lines.Add((' ' * $level) + $scalar[$i]) } else { $lines.Add('') }
+        }
+        return $lines.ToArray()
+    }
+
+    static [bool] Nests([object]$value) {
+        $entries = [LdoYamlWriter]::Entries($value)
+        if ($null -ne $entries) { return $entries.Count -gt 0 }
+        $items = [LdoYamlWriter]::Items($value)
+        return $null -ne $items -and $items.Count -gt 0
+    }
+
+    # A mapping's entries, each @(key, value), or null when the value is not one. Dictionaries
+    # keep their enumeration order, and PSCustomObjects their property order.
+    static [System.Collections.Generic.List[object]] Entries([object]$value) {
+        if ($value -is [System.Collections.IDictionary]) {
+            $entries = [System.Collections.Generic.List[object]]::new()
+            foreach ($key in $value.Keys) { $entries.Add([object[]]@($key, $value[$key])) }
+            return $entries
+        }
+        if ($value -is [System.Management.Automation.PSCustomObject]) {
+            $entries = [System.Collections.Generic.List[object]]::new()
+            foreach ($property in $value.PSObject.Properties) { $entries.Add([object[]]@($property.Name, $property.Value)) }
+            return $entries
+        }
+        return $null
+    }
+
+    # A list's items, or null when the value is not one.
+    static [System.Collections.Generic.List[object]] Items([object]$value) {
+        if ($null -eq $value -or $value -is [string] -or $value -is [System.Collections.IDictionary] -or $value -isnot [System.Collections.IEnumerable]) {
+            return $null
+        }
+        $items = [System.Collections.Generic.List[object]]::new()
+        foreach ($item in $value) { $items.Add($item) }
+        return $items
+    }
+
+    # A scalar's lines: one, or a block's header and lines, each without the indent.
+    [string[]] Scalar([object]$value) {
+        if ($null -eq $value) { return @('null') }
+        if ($value -is [bool]) { return @($value.ToString().ToLowerInvariant()) }
+        if ($value -is [double] -or $value -is [single]) { return @([LdoYamlWriter]::Float([double]$value)) }
+        if ($value -is [int] -or $value -is [long] -or $value -is [System.Numerics.BigInteger] -or $value -is [decimal] -or
+            $value -is [short] -or $value -is [byte] -or $value -is [sbyte] -or $value -is [uint16] -or $value -is [uint32] -or $value -is [uint64]) {
+            return @(([System.IFormattable]$value).ToString($null, [System.Globalization.CultureInfo]::InvariantCulture))
+        }
+        if ($null -ne [LdoYamlWriter]::Entries($value)) { return @('{}') }
+        if ($null -ne [LdoYamlWriter]::Items($value)) { return @('[]') }
+        $text = if ($value -is [datetime]) { $value.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture) }
+        elseif ($value -is [datetimeoffset]) { $value.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture) }
+        else { [string]$value }
+        $block = [LdoYamlWriter]::Block($text)
+        if ($null -ne $block) { return $block }
+        return @([LdoYamlWriter]::String($text))
+    }
+
+    # A float every YAML reader takes as one, written as Python writes it (the shortest that
+    # reads back the same, fixed from 1e-4 up to 1e16), with a point YAML 1.1 wants (1.0e-07),
+    # and .nan, .inf and -.inf for what JSON cannot hold.
+    static [string] Float([double]$value) {
+        if ([double]::IsNaN($value)) { return '.nan' }
+        if ([double]::IsPositiveInfinity($value)) { return '.inf' }
+        if ([double]::IsNegativeInfinity($value)) { return '-.inf' }
+        $shortest = $value.ToString('R', [System.Globalization.CultureInfo]::InvariantCulture)
+        $sign = ''
+        if ($shortest.StartsWith([char]'-')) {
+            $sign = '-'
+            $shortest = $shortest.Substring(1)
+        }
+        $parts = $shortest.Split([char]'E')
+        $mantissa = $parts[0]
+        $exponent = if ($parts.Count -gt 1) { [int]::Parse($parts[1], [System.Globalization.CultureInfo]::InvariantCulture) } else { 0 }
+        $point = $mantissa.IndexOf([char]'.')
+        $before = if ($point -ge 0) { $point } else { $mantissa.Length }
+        $digits = $mantissa.Replace('.', '')
+        $decimal = $before + $exponent  # where the point falls among the digits
+        while ($digits.Length -gt 1 -and $digits[0] -eq [char]'0') {
+            $digits = $digits.Substring(1)
+            $decimal--
+        }
+        $digits = $digits.TrimEnd([char]'0')
+        if ($digits.Length -eq 0) { return $sign + '0.0' }
+        if ($decimal -gt -4 -and $decimal -le 16) {
+            if ($decimal -le 0) { return $sign + '0.' + ('0' * (-$decimal)) + $digits }
+            if ($decimal -ge $digits.Length) { return $sign + $digits + ('0' * ($decimal - $digits.Length)) + '.0' }
+            return $sign + $digits.Substring(0, $decimal) + '.' + $digits.Substring($decimal)
+        }
+        $scientific = $decimal - 1
+        $fraction = if ($digits.Length -gt 1) { $digits.Substring(1) } else { '0' }
+        $signed = if ($scientific -lt 0) { '-' } else { '+' }
+        return $sign + $digits[0] + '.' + $fraction + 'e' + $signed + ([Math]::Abs($scientific)).ToString('00', [System.Globalization.CultureInfo]::InvariantCulture)
+    }
+
+    # The text plain when that reads back as the same string, else as a JSON string.
+    static [string] String([string]$text) {
+        if ([LdoYamlWriter]::Plain.IsMatch($text) -and [Array]::IndexOf([LdoYamlWriter]::Words, $text.ToLowerInvariant()) -lt 0) {
+            return $text
+        }
+        $quoted = [LdoYamlWriter]::JsonEscape.Replace($text, [System.Text.RegularExpressions.MatchEvaluator] {
+                param($found)
+                # By code: a switch on strings compares by culture, where controls are ignorable.
+                $code = [int][char]$found.Value
+                switch ($code) {
+                    34 { return '\"' }
+                    92 { return '\\' }
+                    10 { return '\n' }
+                    13 { return '\r' }
+                    9 { return '\t' }
+                    8 { return '\b' }
+                    12 { return '\f' }
                 }
-            }
-        }
-        return [pscustomobject]@{ Kind = 'nested'; Lines = @($lines) }
+                return '\u' + $code.ToString('x4')
+            })
+        $quoted = [LdoYamlWriter]::Unprintable.Replace($quoted, [System.Text.RegularExpressions.MatchEvaluator] {
+                param($found)
+                return '\u' + ([int][char]$found.Value).ToString('x4')
+            })
+        return '"' + $quoted + '"'
     }
 
-    return [pscustomobject]@{ Kind = 'inline'; Text = (Format-LdoYamlScalar -Value ([string]$Value)) }
+    # A multi-line string as a literal block (the header, then the lines unindented), or null
+    # when it cannot be one: it starts with a space or a line break (the reader would take that
+    # for the indent), holds a control character, or has a line ending in a space or tab, which
+    # would be invisible.
+    static [string[]] Block([string]$text) {
+        if ($text.IndexOf([char]10) -lt 0 -or [LdoYamlWriter]::Control.IsMatch($text) -or
+            ($text.Length -gt 0 -and ($text[0] -eq [char]' ' -or $text[0] -eq [char]10))) {
+            return $null
+        }
+        $body = $text.TrimEnd([char]10)
+        $trailing = $text.Length - $body.Length
+        $chomp = if ($trailing -eq 0) { '|-' } elseif ($trailing -eq 1) { '|' } else { '|+' }
+        $lines = [System.Collections.Generic.List[string]]::new()
+        $lines.Add($chomp)
+        $lines.AddRange($body.Split([char]10))
+        for ($i = 1; $i -lt $trailing; $i++) { $lines.Add('') }
+        for ($i = 1; $i -lt $lines.Count; $i++) {
+            if ($lines[$i].EndsWith([char]' ') -or $lines[$i].EndsWith([char]9)) { return $null }
+        }
+        return $lines.ToArray()
+    }
 }
 
 function ConvertTo-LdoYaml {
@@ -163,20 +302,33 @@ function ConvertTo-LdoYaml {
         Renders an object as clean, human first YAML.
 
     .DESCRIPTION
-        A PowerShell native YAML emitter for the estate's analyst facing files: two space
-        indentation, literal block scalars for multiline strings (KQL reads as written),
-        minimal quoting, deterministic key order (use [ordered] hashtables or
-        PSCustomObjects), and inline {} / [] for empty collections. Pair with
-        ConvertFrom-LdoYaml for round trips.
+        A PowerShell native YAML emitter for the estate's analyst facing files: block style,
+        minimal quoting, deterministic key order (use [ordered] hashtables, PSCustomObjects or
+        ConvertFrom-LdoJson's objects), and {} / [] for empty collections. A string is left
+        plain only when no YAML reader could take it for anything else: yes, no, null, 010,
+        1.0, 12:30, 2026-09-24 and @odata.context are quoted, so YAML 1.1 readers (PyYAML,
+        yamllint, Ansible) and YAML 1.2 readers (yq, Terraform) read back exactly what was
+        written. A multi-line string (KQL) is a literal block that keeps its ending exactly:
+        |- with no final line break, | with one, |+ with more.
+
+        The twin of the ldo CLI's ldo json show --yaml: both write the same YAML, by the
+        same shared cases. Pair with ConvertFrom-LdoYaml for round trips.
 
     .PARAMETER InputObject
-        The object to render (typically an [ordered] hashtable or PSCustomObject).
+        The object to render (typically an [ordered] hashtable, PSCustomObject or
+        ConvertFrom-LdoJson's output).
 
     .PARAMETER Depth
         Maximum nesting depth. Defaults to 32.
 
+    .PARAMETER Indent
+        Spaces per level. Defaults to 2.
+
     .EXAMPLE
         [ordered]@{ display_name = 'Rule'; query = "A`n| take 1" } | ConvertTo-LdoYaml
+
+    .EXAMPLE
+        ConvertFrom-LdoJson -Path ./rule.json | ConvertTo-LdoYaml | Set-Content ./rule.yaml
 
     .OUTPUTS
         System.String
@@ -185,16 +337,11 @@ function ConvertTo-LdoYaml {
     [OutputType([string])]
     param(
         [Parameter(Mandatory, ValueFromPipeline)][AllowNull()]$InputObject,
-        [int]$Depth = 32
+        [int]$Depth = 32,
+        [ValidateRange(1, 8)][int]$Indent = 2
     )
 
     process {
-        $node = ConvertTo-LdoYamlNode -Value $InputObject -Level 0 -Depth $Depth
-        $text = switch ($node.Kind) {
-            'inline' { $node.Text }
-            'block' { (@('|') + $node.Lines) -join "`n" }
-            'nested' { ($node.Lines -join "`n") }
-        }
-        return "$text`n"
+        return [LdoYamlWriter]::new($Indent, $Depth).Render($InputObject)
     }
 }

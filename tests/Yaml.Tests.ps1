@@ -1,5 +1,9 @@
 BeforeDiscovery {
     Import-Module (Join-Path $PSScriptRoot '..' 'LibreDevOpsHelpers' 'LibreDevOpsHelpers.psd1') -Force
+    # The shared cases (tests/shared, copied from ldo-cli): the ldo CLI writes the same YAML.
+    $script:yamlCases = foreach ($case in (ConvertFrom-LdoJson -Path (Join-Path $PSScriptRoot 'shared' 'yaml.json')).cases) {
+        @{ Name = $case.name; Case = $case }
+    }
     $script:yamlReady = [bool](Get-Command yq -ErrorAction SilentlyContinue) -or
     [bool](Get-Module -ListAvailable powershell-yaml)
 }
@@ -30,7 +34,8 @@ Describe 'ConvertTo-LdoYaml' {
             })
 
         $text | Should -Match '(?m)^display_name: Simple rule$'
-        $text | Should -Match '(?m)^query: \|$'
+        # |-, not |: the query has no final line break, and | would read back with one.
+        $text | Should -Match '(?m)^query: \|-$'
         $text | Should -Match '(?m)^  \| project Timestamp, ReportId$'
         $text | Should -Match '(?m)^    - tactic: Execution$'
         # Key order is preserved: display_name before status before query.
@@ -92,8 +97,40 @@ Describe 'ConvertTo-LdoYaml' {
         "$($parsed.display_name)" | Should -Be 'Round trip'
         "$($parsed.enabled_ish)" | Should -Be 'false'
         [int]$parsed.count | Should -Be 3
-        "$($parsed.query)" | Should -Match '\| project Y'
+        "$($parsed.query)" | Should -BeExactly "A`n| where X == 1`n| project Y"
         @($parsed.nested.list).Count | Should -Be 2
         "$($parsed.mappings[0].note)" | Should -Be 'a: b'
     }
 }
+
+Describe 'Shared cases: writing YAML' {
+    It '<Name>' -ForEach $yamlCases {
+        $written = ConvertFrom-LdoJson -Content $Case.json | ConvertTo-LdoYaml
+        # Ordinal: Should -BeExactly, like -ceq, takes control characters for nothing.
+        [string]::Equals($written, $Case.yaml) | Should -BeTrue -Because "it wrote:`n$written`nand the case wants:`n$($Case.yaml)"
+    }
+}
+
+Describe 'ConvertTo-LdoYaml quoting' {
+    It 'quotes what YAML 1.1 readers would retype: <_>' -ForEach @('12:30', '2026-09-24', '0x1F', '.inf', 'yes', 'N', '@odata.context') {
+        ConvertTo-LdoYaml -InputObject ([ordered]@{ v = $_ }) | Should -BeExactly "v: `"$_`"`n"
+    }
+
+    It 'keeps a block''s ending exactly: <Name>' -ForEach @(
+        @{ Name = 'none'; Text = "a`nb"; Header = '|-' }
+        @{ Name = 'one'; Text = "a`nb`n"; Header = '|' }
+        @{ Name = 'two'; Text = "a`nb`n`n"; Header = '|+' }
+    ) {
+        ConvertTo-LdoYaml -InputObject ([ordered]@{ q = $Text }) | Should -Match ('(?m)^q: ' + [regex]::Escape($Header) + '$')
+    }
+
+    It 'writes floats as Python does, and dates as ISO 8601' {
+        ConvertTo-LdoYaml -InputObject ([ordered]@{ a = 1.0; b = 1e-7; c = 1e16; d = [double]::NaN }) | Should -BeExactly "a: 1.0`nb: 1.0e-07`nc: 1.0e+16`nd: .nan`n"
+        ConvertTo-LdoYaml -InputObject ([ordered]@{ at = [datetime]::new(2026, 12, 4, 10, 0, 0, [DateTimeKind]::Utc) }) | Should -BeExactly "at: `"2026-12-04T10:00:00.0000000Z`"`n"
+    }
+
+    It 'indents as asked' {
+        ConvertTo-LdoYaml -InputObject ([ordered]@{ a = [ordered]@{ b = 1 } }) -Indent 4 | Should -BeExactly "a:`n    b: 1`n"
+    }
+}
+

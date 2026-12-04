@@ -88,6 +88,37 @@ General purpose helpers shared across the toolkit.
 - `New-LdoPassword`, `New-LdoRandomSequence`
 - `ConvertTo-LdoBoolean`, `ConvertTo-LdoNull`
 
+### Json
+JSON read as people write it: keys kept in order and case-sensitive, every digit of a big number
+kept, and strings never turned into dates. The twin of the ldo CLI's `ldo json` commands, and the
+two agree exactly: both test suites run the same cases (`tests/shared`).
+- `ConvertFrom-LdoJson` reads one document or several (JSON lines, or documents back to back)
+- `Repair-LdoJson` fixes what is nearly JSON (comments, trailing commas, single quotes, unquoted
+  keys, Python's `True` and `None`, `NaN`) and returns the text, otherwise as written
+- `Test-LdoJson` lists every problem in a file, or every `.json` under a folder, with its line and
+  column; `-Quiet` answers whether it passed
+- `Get-LdoJsonValue` reads a field path such as `alert.mitre[].tactic` or `items[-1].name`
+- `Merge-LdoJson` lays documents over each other: a deep merge by default, or an RFC 7396 merge
+  patch with `-Patch`; `-Lists` chooses how lists combine, and `-Strict` refuses a key nothing
+  before had (a typo in an overlay)
+
+`-Repair` (logging each fix with its line and column) and `-Expand` (JSON held in a string, such
+as a Logic App definition) work on all of them.
+
+```powershell
+# Each environment's settings, the base with its overlay laid over it.
+Merge-LdoJson -Path ./base.json, ./prod.json -Lists by-key=name -Strict | ConvertTo-LdoYaml
+
+# What each overlay changed, and from what.
+Merge-LdoJson -Path ./base.json, ./prod.json -Changes | Format-Table Path, Change, From, To, File
+```
+
+### Yaml
+- `ConvertTo-LdoYaml` writes block-style YAML, quoting only what a YAML 1.1 or 1.2 reader could
+  read as something else (`yes`, `12:30`, `2026-09-24`, `0x1F`), and keeping a multi-line string's
+  ending exactly (`|-`, `|` or `|+`). It writes what `ldo json show --yaml` writes.
+- `ConvertFrom-LdoYaml` reads YAML through yq, or the powershell-yaml module
+
 ### Graph
 Resilient Microsoft Graph and Azure REST helpers.
 - `Invoke-LdoWithRetry`, `Invoke-LdoGraphRequest`, `Get-LdoGraphToken`, `Clear-LdoGraphTokenCache`,

@@ -1,0 +1,1836 @@
+Set-StrictMode -Version Latest
+
+# JSON as people and tools really write it: read strictly, repaired, checked, values got out of
+# it by path, and merged. The twin of the ldo CLI's core.json_text, core.field_paths and
+# core.json_merge (libre-devops/ldo-cli). The cases in tests/shared are the contract both meet:
+# change a case in ldo-cli first, copy it here, and make both meet it.
+#
+# JSON objects are read as ordered dictionaries that are case-sensitive, as JSON's keys are
+# (ConvertFrom-Json refuses keys that differ only in case), strings stay strings (no dates), and
+# numbers are [long], [System.Numerics.BigInteger] or [double]. The work is done in classes,
+# whose methods return lists whole where a function would unroll them.
+
+class LdoJsonNote {
+    # Something found in, or done to, JSON text: where (line and column in the text as given,
+    # from 1, the column in characters), how much it matters (error, warning or fixed), which
+    # rule, and what it means.
+    [int]$Line
+    [int]$Column
+    [string]$Severity
+    [string]$Rule
+    [string]$Message
+
+    LdoJsonNote([int]$line, [int]$column, [string]$severity, [string]$rule, [string]$message) {
+        $this.Line = $line
+        $this.Column = $column
+        $this.Severity = $severity
+        $this.Rule = $rule
+        $this.Message = $message
+    }
+}
+
+class LdoJsonError : System.FormatException {
+    # Text that is not JSON. Repairable names the rules it breaks that repairing fixes, and
+    # Complete says whether that is all that is wrong. Empty is set when there is no text.
+    [string[]]$Repairable = @()
+    [bool]$Complete
+    [bool]$Empty
+
+    LdoJsonError([string]$message) : base($message) {}
+}
+
+class LdoJsonReadError : System.Exception {
+    # Where a strict read stopped, as an offset in the text it read.
+    [int]$Offset
+    [string]$Reason
+
+    LdoJsonReadError([string]$reason, [int]$offset) : base($reason) {
+        $this.Reason = $reason
+        $this.Offset = $offset
+    }
+}
+
+class LdoJsonNonFinite : System.Exception {
+    # NaN or Infinity, which JSON cannot hold, met while reading strictly.
+    [string]$Word
+
+    LdoJsonNonFinite([string]$word) : base($word) {
+        $this.Word = $word
+    }
+}
+
+class LdoJsonRunTogether : System.Exception {
+    # A second document on the line the one before it ended, met while reading strictly.
+    [int]$Offset
+
+    LdoJsonRunTogether([int]$offset) : base('run together') {
+        $this.Offset = $offset
+    }
+}
+
+class LdoJsonTokens {
+    # The text as tokens, in three arrays side by side: kind, text and offset.
+    static [regex]$Pattern = [regex]::new(@'
+(?<space>\s+)
+|(?<comment>//[^\n]*|/\*.*?\*/)
+|(?<string>"(?:[^"\\\n]|\\.)*")
+|(?<quoted>'(?:[^'\\\n]|\\.)*')
+|(?<number>-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)
+|(?<word>-?[A-Za-z_$][A-Za-z0-9_$]*)
+|(?<punct>[{}\[\]:,])
+|(?<other>.)
+'@, 'IgnorePatternWhitespace, Singleline')
+    static [string[]]$Kinds = @('space', 'comment', 'string', 'quoted', 'number', 'word', 'punct', 'other')
+
+    [string[]]$Kind
+    [string[]]$Text
+    [int[]]$Offset
+    [int]$Count
+
+    LdoJsonTokens([string]$text) {
+        $found = [LdoJsonTokens]::Pattern.Matches($text)
+        $this.Count = $found.Count
+        $this.Kind = [string[]]::new($this.Count)
+        $this.Text = [string[]]::new($this.Count)
+        $this.Offset = [int[]]::new($this.Count)
+        $groups = [int[]]::new(8)
+        for ($k = 0; $k -lt 8; $k++) {
+            $groups[$k] = [LdoJsonTokens]::Pattern.GroupNumberFromName([LdoJsonTokens]::Kinds[$k])
+        }
+        for ($i = 0; $i -lt $this.Count; $i++) {
+            $match = $found[$i]
+            $this.Text[$i] = $match.Value
+            $this.Offset[$i] = $match.Index
+            for ($k = 0; $k -lt 8; $k++) {
+                if ($match.Groups[$groups[$k]].Success) {
+                    $this.Kind[$i] = [LdoJsonTokens]::Kinds[$k]
+                    break
+                }
+            }
+        }
+    }
+}
+
+class LdoJsonLines {
+    # Offsets in a text as lines and columns, counted from 1, a column in characters (a pair
+    # of surrogates is one), as Python counts them.
+    [int[]]$Starts
+    [string]$Text
+    [bool]$Astral
+
+    LdoJsonLines([string]$text) {
+        $found = [System.Collections.Generic.List[int]]::new()
+        $found.Add(0)
+        $at = $text.IndexOf([char]10)
+        while ($at -ge 0) {
+            $found.Add($at + 1)
+            $at = $text.IndexOf([char]10, $at + 1)
+        }
+        $this.Starts = $found.ToArray()
+        $this.Text = $text
+        $this.Astral = $text -cmatch '[\ud800-\udfff]'
+    }
+
+    [int[]] At([int]$offset) {
+        $index = [Array]::BinarySearch($this.Starts, $offset)
+        $line = if ($index -ge 0) { $index + 1 } else { -bnot $index }
+        $start = $this.Starts[$line - 1]
+        $column = $offset - $start + 1
+        if ($this.Astral) {
+            for ($i = $start + 1; $i -lt $offset; $i++) {
+                if ([char]::IsLowSurrogate($this.Text[$i]) -and [char]::IsHighSurrogate($this.Text[$i - 1])) {
+                    $column--
+                }
+            }
+        }
+        return @($line, $column)
+    }
+}
+
+class LdoJsonReader {
+    # Reads documents one after another, strictly, from tokens, and notices a key given twice.
+    [LdoJsonTokens]$Tokens
+    [string]$Text
+    [int]$At
+    [int]$End
+    [bool]$Duplicates
+
+    LdoJsonReader([string]$text) {
+        $this.Text = $text
+        $this.Tokens = [LdoJsonTokens]::new($text)
+    }
+
+    # Each document as @(value, start, end). With runTogether set, a document starting on the
+    # line the one before it ended is refused, as reading strictly does.
+    [System.Collections.Generic.List[object]] Documents([bool]$runTogether) {
+        $found = [System.Collections.Generic.List[object]]::new()
+        $this.SkipSpace()
+        $previous = -1
+        while ($this.At -lt $this.Tokens.Count) {
+            $start = $this.Tokens.Offset[$this.At]
+            if ($runTogether -and $previous -ge 0 -and $this.Text.IndexOf([char]10, $previous, $start - $previous) -lt 0) {
+                throw [LdoJsonRunTogether]::new($start)
+            }
+            $entry = [object[]]::new(3)
+            $entry[0] = $this.Value()
+            $entry[1] = $start
+            $entry[2] = $this.End
+            $found.Add($entry)
+            $previous = $this.End
+            $this.SkipSpace()
+        }
+        return $found
+    }
+
+    [void] SkipSpace() {
+        while ($this.At -lt $this.Tokens.Count -and $this.Tokens.Kind[$this.At] -ceq 'space') {
+            $space = $this.Tokens.Text[$this.At]
+            $other = [regex]::Match($space, '[^ \t\r\n]')
+            if ($other.Success) {
+                throw [LdoJsonReadError]::new('Expecting value', $this.Tokens.Offset[$this.At] + $other.Index)
+            }
+            $this.At++
+        }
+    }
+
+    [int] Here() {
+        if ($this.At -lt $this.Tokens.Count) { return $this.Tokens.Offset[$this.At] }
+        return $this.Text.Length
+    }
+
+    [bool] Is([string]$punct) {
+        return $this.At -lt $this.Tokens.Count -and $this.Tokens.Kind[$this.At] -ceq 'punct' -and
+        $this.Tokens.Text[$this.At] -ceq $punct
+    }
+
+    [void] Take() {
+        $this.End = $this.Tokens.Offset[$this.At] + $this.Tokens.Text[$this.At].Length
+        $this.At++
+    }
+
+    [object] Value() {
+        if ($this.At -ge $this.Tokens.Count) { throw [LdoJsonReadError]::new('Expecting value', $this.Text.Length) }
+        $kind = $this.Tokens.Kind[$this.At]
+        $token = $this.Tokens.Text[$this.At]
+        $offset = $this.Tokens.Offset[$this.At]
+        if ($kind -ceq 'punct' -and $token -ceq '{') { return $this.Object() }
+        if ($kind -ceq 'punct' -and $token -ceq '[') { return $this.Array() }
+        if ($kind -ceq 'string') {
+            $this.Take()
+            return [LdoJsonReader]::DecodeString($token, $offset)
+        }
+        if ($kind -ceq 'number') {
+            $this.Take()
+            return [LdoJsonReader]::Number($token)
+        }
+        if ($kind -ceq 'word') {
+            if ($token -ceq 'true') { $this.Take(); return $true }
+            if ($token -ceq 'false') { $this.Take(); return $false }
+            if ($token -ceq 'null') { $this.Take(); return $null }
+            if ([LdoJsonWalk]::NonFinite -ccontains $token) { throw [LdoJsonNonFinite]::new($token) }
+        }
+        if ($kind -ceq 'other' -and $token -ceq '"') {
+            throw [LdoJsonReadError]::new('Unterminated string starting at', $offset)
+        }
+        throw [LdoJsonReadError]::new('Expecting value', $offset)
+    }
+
+    [object] Object() {
+        $this.Take()
+        $result = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
+        $this.SkipSpace()
+        if ($this.Is('}')) {
+            $this.Take()
+            return $result
+        }
+        while ($true) {
+            if ($this.At -ge $this.Tokens.Count -or $this.Tokens.Kind[$this.At] -cne 'string') {
+                throw [LdoJsonReadError]::new('Expecting property name enclosed in double quotes', $this.Here())
+            }
+            $key = [LdoJsonReader]::DecodeString($this.Tokens.Text[$this.At], $this.Tokens.Offset[$this.At])
+            $this.Take()
+            $this.SkipSpace()
+            if (-not $this.Is(':')) { throw [LdoJsonReadError]::new("Expecting ':' delimiter", $this.Here()) }
+            $this.Take()
+            $this.SkipSpace()
+            $item = $this.Value()
+            if ($result.Contains($key)) { $this.Duplicates = $true }
+            $result[$key] = $item
+            $this.SkipSpace()
+            if ($this.Is(',')) {
+                $this.Take()
+                $this.SkipSpace()
+                continue
+            }
+            if ($this.Is('}')) {
+                $this.Take()
+                return $result
+            }
+            throw [LdoJsonReadError]::new("Expecting ',' delimiter", $this.Here())
+        }
+        throw [LdoJsonReadError]::new('Expecting value', $this.Here())
+    }
+
+    [object] Array() {
+        $this.Take()
+        $items = [System.Collections.Generic.List[object]]::new()
+        $this.SkipSpace()
+        if ($this.Is(']')) {
+            $this.Take()
+            return $items.ToArray()
+        }
+        while ($true) {
+            $items.Add($this.Value())
+            $this.SkipSpace()
+            if ($this.Is(',')) {
+                $this.Take()
+                $this.SkipSpace()
+                continue
+            }
+            if ($this.Is(']')) {
+                $this.Take()
+                return $items.ToArray()
+            }
+            throw [LdoJsonReadError]::new("Expecting ',' delimiter", $this.Here())
+        }
+        throw [LdoJsonReadError]::new('Expecting value', $this.Here())
+    }
+
+    static [object] Number([string]$token) {
+        $invariant = [System.Globalization.CultureInfo]::InvariantCulture
+        if ($token.IndexOfAny([char[]]'.eE') -lt 0) {
+            [long]$small = 0
+            if ([long]::TryParse($token, [System.Globalization.NumberStyles]::AllowLeadingSign, $invariant, [ref]$small)) {
+                return $small
+            }
+            return [System.Numerics.BigInteger]::Parse($token, $invariant)
+        }
+        return [double]::Parse($token, [System.Globalization.NumberStyles]::Float, $invariant)
+    }
+
+    # A string token (quotes and all) as the text it holds. The offset places an error.
+    static [string] DecodeString([string]$token, [int]$offset) {
+        $inner = $token.Substring(1, $token.Length - 2)
+        $control = [regex]::Match($inner, '[\x00-\x1f]')
+        if ($control.Success) {
+            throw [LdoJsonReadError]::new('Invalid control character at', $offset + 1 + $control.Index)
+        }
+        if ($inner.IndexOf([char]92) -lt 0) { return $inner }
+        foreach ($escape in [regex]::Matches($inner, '\\(u[0-9a-fA-F]{4}|.)', 'Singleline')) {
+            $code = $escape.Groups[1].Value
+            if ($code.Length -ne 5 -and '"\/bfnrt'.IndexOf($code[0]) -lt 0) {
+                throw [LdoJsonReadError]::new('Invalid \escape', $offset + 1 + $escape.Index)
+            }
+        }
+        return [regex]::Replace($inner, '\\(u[0-9a-fA-F]{4}|.)', [System.Text.RegularExpressions.MatchEvaluator] {
+                param($found)
+                $code = $found.Groups[1].Value
+                if ($code.Length -eq 5) { return [string][char][System.Convert]::ToInt32($code.Substring(1), 16) }
+                switch -CaseSensitive ($code) {
+                    'b' { return [string][char]8 }
+                    'f' { return [string][char]12 }
+                    'n' { return [string][char]10 }
+                    'r' { return [string][char]13 }
+                    't' { return [string][char]9 }
+                }
+                return $code
+            }, 'Singleline')
+    }
+}
+
+class LdoJsonRepair {
+    # One thing repairing changes: where, by which rule, said as done and as a problem.
+    [int]$Line
+    [int]$Column
+    [string]$Rule
+    [string]$Done
+    [string]$Wrong
+
+    LdoJsonRepair([int[]]$at, [string]$rule, [string]$done, [string]$wrong) {
+        $this.Line = $at[0]
+        $this.Column = $at[1]
+        $this.Rule = $rule
+        $this.Done = $done
+        $this.Wrong = $wrong
+    }
+
+    [LdoJsonNote] Fixed() { return [LdoJsonNote]::new($this.Line, $this.Column, 'fixed', $this.Rule, $this.Done) }
+
+    [LdoJsonNote] Problem() { return [LdoJsonNote]::new($this.Line, $this.Column, 'error', $this.Rule, $this.Wrong) }
+}
+
+class LdoJsonWalk {
+    # One pass over the text's tokens: the repaired text, piece by piece with the token each
+    # came from, and each repair made.
+    static [string[]]$NonFinite = @('NaN', 'Infinity', '-Infinity')
+    static [string[]]$ValueWords = @('true', 'false', 'null', 'True', 'False', 'None', 'undefined', 'NaN', 'Infinity', '-Infinity')
+    static [string[]]$ValueKinds = @('string', 'quoted', 'number', 'word')
+
+    [LdoJsonTokens]$Tokens
+    [LdoJsonLines]$Lines
+    [System.Collections.Generic.List[LdoJsonRepair]]$Repairs
+    [System.Collections.Generic.List[string]]$Written
+    [System.Collections.Generic.List[int]]$From
+    [System.Collections.Generic.List[string]]$Depth
+    [int]$EndedLine
+
+    LdoJsonWalk([string]$text) {
+        $this.Tokens = [LdoJsonTokens]::new($text)
+        $this.Lines = [LdoJsonLines]::new($text)
+        $this.Repairs = [System.Collections.Generic.List[LdoJsonRepair]]::new()
+        $this.Written = [System.Collections.Generic.List[string]]::new()
+        $this.From = [System.Collections.Generic.List[int]]::new()
+        $this.Depth = [System.Collections.Generic.List[string]]::new()
+        for ($i = 0; $i -lt $this.Tokens.Count; $i++) {
+            $this.Token($i)
+        }
+    }
+
+    # The text with every repair made.
+    [string] Text() { return [string]::Concat($this.Written) }
+
+    # The rules the repairs follow, each once, in the order first met.
+    [string[]] Rules() {
+        $seen = [System.Collections.Generic.List[string]]::new()
+        foreach ($repair in $this.Repairs) {
+            if (-not $seen.Contains($repair.Rule)) { $seen.Add($repair.Rule) }
+        }
+        return $seen.ToArray()
+    }
+
+    # Where an offset in the repaired text was in the text as given.
+    [int[]] Original([int]$position) {
+        if ($this.Written.Count -eq 0) { return @(1, 1) }
+        $starts = [int[]]::new($this.Written.Count)
+        $total = 0
+        for ($i = 0; $i -lt $this.Written.Count; $i++) {
+            $starts[$i] = $total
+            $total += $this.Written[$i].Length
+        }
+        $index = [Array]::BinarySearch($starts, $position)
+        if ($index -lt 0) { $index = (-bnot $index) - 1 }
+        $index = [Math]::Max($index, 0)
+        $token = $this.From[$index]
+        $inside = [Math]::Min($position - $starts[$index], [Math]::Max($this.Tokens.Text[$token].Length - 1, 0))
+        return $this.Lines.At($this.Tokens.Offset[$token] + $inside)
+    }
+
+    # Keys given twice in one object, and unless duplicatesOnly, keys that differ only in case.
+    [System.Collections.Generic.List[LdoJsonNote]] KeyNotes([bool]$duplicatesOnly) {
+        $notes = [System.Collections.Generic.List[LdoJsonNote]]::new()
+        $objects = [System.Collections.Generic.List[object]]::new()
+        for ($i = 0; $i -lt $this.Tokens.Count; $i++) {
+            $kind = $this.Tokens.Kind[$i]
+            $text = $this.Tokens.Text[$i]
+            if ($kind -ceq 'punct' -and ($text -ceq '{' -or $text -ceq '[')) {
+                $keys = $null
+                if ($text -ceq '{') { $keys = [System.Collections.Generic.Dictionary[string, string[]]]::new([System.StringComparer]::Ordinal) }
+                $objects.Add($keys)
+            }
+            elseif ($kind -ceq 'punct' -and ($text -ceq '}' -or $text -ceq ']')) {
+                if ($objects.Count -gt 0) { $objects.RemoveAt($objects.Count - 1) }
+            }
+            elseif ($objects.Count -gt 0 -and $null -ne $objects[$objects.Count - 1] -and $this.IsKey($i)) {
+                $note = $this.Seen($objects[$objects.Count - 1], $i)
+                if ($null -ne $note) { $notes.Add($note) }
+            }
+        }
+        if (-not $duplicatesOnly) { return $notes }
+        $only = [System.Collections.Generic.List[LdoJsonNote]]::new()
+        foreach ($note in $notes) {
+            if ($note.Rule -ceq 'duplicate-key') { $only.Add($note) }
+        }
+        return $only
+    }
+
+    [LdoJsonNote] Seen([System.Collections.Generic.Dictionary[string, string[]]]$keys, [int]$index) {
+        $key = [LdoJsonWalk]::KeyText($this.Tokens.Kind[$index], $this.Tokens.Text[$index])
+        $folded = $key.ToLowerInvariant()
+        $at = $this.Lines.At($this.Tokens.Offset[$index])
+        if (-not $keys.ContainsKey($folded)) {
+            $keys[$folded] = @($key, "line $($at[0]), column $($at[1])")
+            return $null
+        }
+        $first = $keys[$folded][0]
+        $firstAt = $keys[$folded][1]
+        if ([string]::Equals($first, $key)) {
+            $message = "the key `"$key`" again (first at $firstAt): a reader keeps one, most often the last, and says nothing"
+            return [LdoJsonNote]::new($at[0], $at[1], 'warning', 'duplicate-key', $message)
+        }
+        $message = "the key `"$key`" differs from `"$first`" (at $firstAt) only in case: PowerShell's ConvertFrom-Json refuses that"
+        return [LdoJsonNote]::new($at[0], $at[1], 'warning', 'case-only-key', $message)
+    }
+
+    [void] Token([int]$index) {
+        $kind = $this.Tokens.Kind[$index]
+        $text = $this.Tokens.Text[$index]
+        $scalar = $this.IsScalar($index)
+        if ($this.Depth.Count -eq 0 -and ($scalar -or ($kind -ceq 'punct' -and ($text -ceq '{' -or $text -ceq '[')))) {
+            $this.StartsDocument($index)
+        }
+        if ($kind -ceq 'comment') {
+            $this.Fix($index, 'comment', 'removed a comment', 'a comment: JSON has none')
+            $this.Write(' ', $index)  # keeps the tokens either side of it apart
+        }
+        elseif ($kind -ceq 'quoted') {
+            $this.Fix($index, 'single-quote', 'double-quoted a single-quoted string', 'a single-quoted string: JSON strings take double quotes')
+            $this.Write([LdoJsonWalk]::DoubleQuoted($text), $index)
+        }
+        elseif ($kind -ceq 'word') {
+            $this.Word($index)
+        }
+        elseif ($kind -ceq 'punct') {
+            $this.Punct($index)
+        }
+        else {
+            $this.Write($text, $index)
+        }
+        if ($scalar -and $this.Depth.Count -eq 0) {
+            $this.EndedLine = $this.Lines.At($this.Tokens.Offset[$index])[0]
+        }
+    }
+
+    [void] StartsDocument([int]$index) {
+        if ($this.EndedLine -gt 0 -and $this.Lines.At($this.Tokens.Offset[$index])[0] -eq $this.EndedLine) {
+            $this.Fix($index, 'run-together', 'split documents run together on one line', 'a second document on the line the one before it ended')
+            $this.Write("`n", $index)  # so the repaired text is one document to a line
+        }
+    }
+
+    [void] Word([int]$index) {
+        $word = $this.Tokens.Text[$index]
+        $literal = [LdoJsonWalk]::Literal($word)
+        if ($this.Depth.Count -gt 0 -and $this.Depth[$this.Depth.Count - 1] -ceq '{' -and $this.IsKey($index)) {
+            $this.Fix($index, 'bare-key', "quoted the key $word", "the key $word is unquoted")
+            $this.Write('"' + $word + '"', $index)
+        }
+        elseif ($literal -cne '') {
+            $this.Fix($index, 'literal', "$word became $literal", "$word is not JSON, which writes $literal")
+            $this.Write($literal, $index)
+        }
+        elseif ([LdoJsonWalk]::NonFinite -ccontains $word) {
+            $this.Fix($index, 'non-finite', "$word became null", "$word, which JSON cannot hold")
+            $this.Write('null', $index)
+        }
+        else {
+            $this.Write($word, $index)
+        }
+    }
+
+    [void] Punct([int]$index) {
+        $text = $this.Tokens.Text[$index]
+        if ($text -ceq ',') {
+            $next = $this.Next($index)
+            if ($next -ceq '}' -or $next -ceq ']') {
+                $this.Fix($index, 'trailing-comma', 'removed a trailing comma', 'a trailing comma')
+                return
+            }
+        }
+        $this.Write($text, $index)
+        if ($text -ceq '{' -or $text -ceq '[') {
+            $this.Depth.Add($text)
+        }
+        elseif (($text -ceq '}' -or $text -ceq ']') -and $this.Depth.Count -gt 0) {
+            $this.Depth.RemoveAt($this.Depth.Count - 1)
+            if ($this.Depth.Count -eq 0) { $this.EndedLine = $this.Lines.At($this.Tokens.Offset[$index])[0] }
+        }
+    }
+
+    [bool] IsKey([int]$index) {
+        return [LdoJsonWalk]::ValueKinds -ccontains $this.Tokens.Kind[$index] -and $this.Next($index) -ceq ':'
+    }
+
+    # Whether a token is a whole value: a string, a number, or a word that is one.
+    [bool] IsScalar([int]$index) {
+        $kind = $this.Tokens.Kind[$index]
+        if ($kind -ceq 'word') { return [LdoJsonWalk]::ValueWords -ccontains $this.Tokens.Text[$index] }
+        return $kind -ceq 'string' -or $kind -ceq 'quoted' -or $kind -ceq 'number'
+    }
+
+    # The next token that is not space or a comment, as text; empty at the end.
+    [string] Next([int]$index) {
+        for ($i = $index + 1; $i -lt $this.Tokens.Count; $i++) {
+            $kind = $this.Tokens.Kind[$i]
+            if ($kind -cne 'space' -and $kind -cne 'comment') { return $this.Tokens.Text[$i] }
+        }
+        return ''
+    }
+
+    [void] Write([string]$text, [int]$index) {
+        $this.Written.Add($text)
+        $this.From.Add($index)
+    }
+
+    [void] Fix([int]$index, [string]$rule, [string]$done, [string]$wrong) {
+        $this.Repairs.Add([LdoJsonRepair]::new($this.Lines.At($this.Tokens.Offset[$index]), $rule, $done, $wrong))
+    }
+
+    # Bare words other languages write for JSON's own: repairing writes JSON's. Empty if not one
+    # (a method that returns a string cannot return null).
+    static [string] Literal([string]$word) {
+        if ($word -ceq 'True') { return 'true' }
+        if ($word -ceq 'False') { return 'false' }
+        if ($word -ceq 'None' -or $word -ceq 'undefined') { return 'null' }
+        return ''
+    }
+
+    # A single-quoted string as JSON writes it: \' is a quote, a bare " is escaped, and an
+    # escape JSON has not got loses its backslash, as JavaScript reads it.
+    static [string] DoubleQuoted([string]$text) {
+        $inner = $text.Substring(1, $text.Length - 2)
+        $swapped = [regex]::Replace($inner, '\\.|"', [System.Text.RegularExpressions.MatchEvaluator] {
+                param($found)
+                $part = $found.Value
+                if ($part -ceq '"') { return '\"' }
+                if ($part[1] -ceq [char]39) { return [string][char]39 }
+                if ('"\/bfnrtu'.IndexOf($part[1]) -ge 0) { return $part }
+                return [string]$part[1]
+            }, 'Singleline')
+        return '"' + $swapped + '"'
+    }
+
+    # A key as a reader sees it once its quotes and escapes are gone.
+    static [string] KeyText([string]$kind, [string]$text) {
+        $asJson = if ($kind -ceq 'quoted') { [LdoJsonWalk]::DoubleQuoted($text) } else { $text }
+        if ($kind -cne 'string' -and $kind -cne 'quoted') { return $asJson }
+        try {
+            return [LdoJsonReader]::DecodeString($asJson, 0)
+        }
+        catch {
+            return $asJson.Substring(1, $asJson.Length - 2)
+        }
+    }
+}
+
+class LdoJsonText {
+    # Reading (strictly or repaired), checking and expanding: core.json_text's parse, check and
+    # expand.
+
+    # The exception thrown, under the MethodInvocationException PowerShell wraps around one
+    # thrown from a method a method called.
+    static [System.Exception] Cause([System.Exception]$exception) {
+        while ($exception -is [System.Management.Automation.MethodInvocationException] -and $null -ne $exception.InnerException) {
+            $exception = $exception.InnerException
+        }
+        return $exception
+    }
+    # Whether the text starts with a byte order mark. Not String.StartsWith, which compares by
+    # culture, where the mark is ignorable and so starts every string.
+    static [bool] HasBom([string]$text) {
+        return $text.Length -gt 0 -and $text[0] -eq [char]0xFEFF
+    }
+
+    static [System.Collections.Specialized.OrderedDictionary]$Repairable = [ordered]@{
+        'comment' = 'comments'
+        'trailing-comma' = 'trailing commas'
+        'single-quote' = 'single-quoted strings'
+        'bare-key' = 'unquoted keys'
+        'literal' = "Python's True, False and None, and JavaScript's undefined"
+        'non-finite' = 'NaN and Infinity'
+        'run-together' = 'documents run together on one line'
+    }
+
+    # Every document in the text, and the notes on them (repairs made, and warnings), as an
+    # object with Documents, Notes and (repaired) Text. Throws LdoJsonError.
+    static [object] Parse([string]$text, [bool]$repair) {
+        if ([LdoJsonText]::HasBom($text)) { $text = $text.Substring(1) }
+        if ($text.Trim().Length -eq 0) {
+            $empty = [LdoJsonError]::new('the input is empty')
+            $empty.Empty = $true
+            throw $empty
+        }
+        if ($repair) { return [LdoJsonText]::ParseRepaired($text) }
+        return [LdoJsonText]::ParseStrict($text)
+    }
+
+    static [object] ParseStrict([string]$text) {
+        $reader = [LdoJsonReader]::new($text)
+        $found = $null
+        try {
+            $found = $reader.Documents($true)
+        }
+        catch [LdoJsonReadError] {
+            $at = [LdoJsonLines]::new($text).At([LdoJsonText]::Cause($_.Exception).Offset)
+            throw [LdoJsonText]::NotJson("not JSON: $([LdoJsonText]::Cause($_.Exception).Reason) at line $($at[0]), column $($at[1])", [LdoJsonWalk]::new($text))
+        }
+        catch [LdoJsonNonFinite] {
+            throw [LdoJsonText]::NonFiniteError($text, [LdoJsonText]::Cause($_.Exception).Word)
+        }
+        catch [LdoJsonRunTogether] {
+            $at = [LdoJsonLines]::new($text).At([LdoJsonText]::Cause($_.Exception).Offset)
+            $message = "not JSON: a second document starts at line $($at[0]), column $($at[1]), on the line the one before it ended"
+            throw [LdoJsonText]::NotJson($message, [LdoJsonWalk]::new($text))
+        }
+        $notes = [System.Collections.Generic.List[LdoJsonNote]]::new()
+        if ($reader.Duplicates) { $notes = [LdoJsonWalk]::new($text).KeyNotes($true) }
+        return [pscustomobject]@{ Documents = [LdoJsonText]::Values($found); Notes = $notes.ToArray(); Text = $text }
+    }
+
+    static [object] ParseRepaired([string]$text) {
+        $walk = [LdoJsonWalk]::new($text)
+        $repaired = $walk.Text()
+        $reader = [LdoJsonReader]::new($repaired)
+        $found = $null
+        try {
+            $found = $reader.Documents($false)
+        }
+        catch [LdoJsonReadError] {
+            $at = $walk.Original([LdoJsonText]::Cause($_.Exception).Offset)
+            throw [LdoJsonError]::new("not JSON, even repaired: $([LdoJsonText]::Cause($_.Exception).Reason) at line $($at[0]), column $($at[1])")
+        }
+        $notes = [System.Collections.Generic.List[LdoJsonNote]]::new()
+        foreach ($repair in $walk.Repairs) { $notes.Add($repair.Fixed()) }
+        if ($reader.Duplicates) { $notes.AddRange($walk.KeyNotes($true)) }
+        return [pscustomobject]@{ Documents = [LdoJsonText]::Values($found); Notes = $notes.ToArray(); Text = $repaired }
+    }
+
+    # What is wrong with the text as JSON, in order: errors where it is not JSON (most of which
+    # repairing fixes), and warnings where it is, but a reader may lose or refuse part of it.
+    static [LdoJsonNote[]] Check([string]$text) {
+        $notes = [System.Collections.Generic.List[LdoJsonNote]]::new()
+        if ([LdoJsonText]::HasBom($text)) {
+            $notes.Add([LdoJsonNote]::new(1, 1, 'warning', 'byte-order-mark', "a byte order mark: Python's json and Go's encoding/json refuse it"))
+            $text = $text.Substring(1)
+        }
+        if ($text.Trim().Length -eq 0) {
+            $notes.Add([LdoJsonNote]::new(1, 1, 'error', 'not-json', 'no JSON at all: the text is empty'))
+            return $notes.ToArray()
+        }
+        $walk = [LdoJsonWalk]::new($text)
+        foreach ($repair in $walk.Repairs) { $notes.Add($repair.Problem()) }
+        $notes.AddRange([LdoJsonText]::DecodeProblems($walk))
+        $notes.AddRange($walk.KeyNotes($false))
+        # A stable sort, by line and then column, as Python's sorted is.
+        $key = [System.Func[LdoJsonNote, long]] { param($note) [long]$note.Line * 4294967296 + $note.Column }
+        return [System.Linq.Enumerable]::ToArray([System.Linq.Enumerable]::OrderBy($notes, $key))
+    }
+
+    # Where the text is still not JSON once repaired: what repairing cannot fix.
+    static [LdoJsonNote[]] DecodeProblems([LdoJsonWalk]$walk) {
+        try {
+            [void][LdoJsonReader]::new($walk.Text()).Documents($false)
+        }
+        catch [LdoJsonReadError] {
+            $at = $walk.Original([LdoJsonText]::Cause($_.Exception).Offset)
+            return @([LdoJsonNote]::new($at[0], $at[1], 'error', 'not-json', "not JSON: $([LdoJsonText]::Cause($_.Exception).Reason)"))
+        }
+        return @()
+    }
+
+    static [LdoJsonError] NotJson([string]$message, [LdoJsonWalk]$walk) {
+        $refused = [LdoJsonError]::new($message)
+        $refused.Repairable = $walk.Rules()
+        $refused.Complete = $refused.Repairable.Count -gt 0 -and [LdoJsonText]::DecodeProblems($walk).Count -eq 0
+        return $refused
+    }
+
+    static [LdoJsonError] NonFiniteError([string]$text, [string]$word) {
+        $walk = [LdoJsonWalk]::new($text)
+        $where = ''
+        foreach ($repair in $walk.Repairs) {
+            if ($repair.Rule -ceq 'non-finite') {
+                $where = " at line $($repair.Line), column $($repair.Column)"
+                break
+            }
+        }
+        return [LdoJsonText]::NotJson("not JSON: $word$where, which JSON cannot hold", $walk)
+    }
+
+    static [object[]] Values([System.Collections.Generic.List[object]]$found) {
+        $documents = [object[]]::new($found.Count)
+        for ($i = 0; $i -lt $found.Count; $i++) { $documents[$i] = $found[$i][0] }
+        return $documents
+    }
+
+    # The value with every string that holds a JSON object or array replaced by what it holds,
+    # however deep; counter[0] counts them.
+    static [object] Expand([object]$value, [int[]]$counter) {
+        if ($value -is [System.Collections.IDictionary]) {
+            $result = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
+            foreach ($key in $value.Keys) { $result[[string]$key] = [LdoJsonText]::Expand($value[$key], $counter) }
+            return $result
+        }
+        if ($value -is [System.Collections.IList]) {
+            $items = [object[]]::new($value.Count)
+            for ($i = 0; $i -lt $value.Count; $i++) { $items[$i] = [LdoJsonText]::Expand($value[$i], $counter) }
+            return $items
+        }
+        if ($value -is [string]) { return [LdoJsonText]::ExpandString($value, $counter) }
+        return $value
+    }
+
+    static [object] ExpandString([string]$text, [int[]]$counter) {
+        $stripped = $text.Trim()
+        if ($stripped.Length -lt 2) { return $text }
+        $ends = [string]$stripped[0] + [string]$stripped[$stripped.Length - 1]
+        if ($ends -cne '{}' -and $ends -cne '[]') { return $text }
+        $found = $null
+        try {
+            $found = [LdoJsonReader]::new($stripped).Documents($false)
+        }
+        catch {
+            return $text  # an ARM expression such as [concat(...)], or any other text
+        }
+        if ($found.Count -ne 1) { return $text }
+        $counter[0]++
+        return [LdoJsonText]::Expand($found[0][0], $counter)
+    }
+}
+
+class LdoFieldPathError : System.ArgumentException {
+    # A field path that cannot be read: Character is where (from 1), or 0 when it is empty.
+    [int]$Character
+
+    LdoFieldPathError([string]$message, [int]$character) : base($message) {
+        $this.Character = $character
+    }
+}
+
+class LdoFieldPathMissing : System.Exception {
+    # Nothing at a path, and (Hint) what is there instead.
+    [string]$Hint
+
+    LdoFieldPathMissing([string]$message, [string]$hint) : base($message) {
+        $this.Hint = $hint
+    }
+}
+
+class LdoFieldStep {
+    # One step of a path: a Key, an item by Index, or (neither) every item.
+    [string]$Key
+    [object]$Index
+    [bool]$IsKey
+
+    LdoFieldStep() {}
+}
+
+class LdoFieldMatch {
+    # A value a path found, and the path that names it alone: alert.mitre[1].tactic for one
+    # item of alert.mitre[].tactic.
+    [string]$Path
+    [object]$Value
+
+    LdoFieldMatch([string]$path, [object]$value) {
+        $this.Path = $path
+        $this.Value = $value
+    }
+}
+
+class LdoFieldPath {
+    # Field paths: core.field_paths' parse, resolve and display.
+    static [string]$Syntax = 'write a path as alert.severity, items[0], items[-1] (the last), items[].name (every ' +
+    'item), or ["key.with.dots"] for a key a plain name cannot spell; . is the whole document'
+    static [regex]$Part = [regex]::new(@'
+\G(?:
+(?<dot>\.)?(?<name>[^.\[\]\s"']+)
+|\[(?<index>-?[0-9]+)\]
+|\[(?<every>)\]
+|\["(?<double>(?:[^"\\]|\\.)*)"\]
+|\['(?<single>(?:[^'\\]|\\.)*)'\]
+)
+'@, 'IgnorePatternWhitespace, Singleline')
+    static [regex]$PlainKey = [regex]::new('\A[^.\[\]\s"'']+\z')
+    static [int]$KeysShown = 20
+
+    static [LdoFieldStep[]] Parse([string]$path) {
+        if ([string]::Equals($path.Trim(), '.')) { return @() }
+        $steps = [System.Collections.Generic.List[LdoFieldStep]]::new()
+        $position = 0
+        while ($position -lt $path.Length) {
+            $found = [LdoFieldPath]::Part.Match($path, $position)
+            if (-not $found.Success -or ($steps.Count -gt 0 -and $found.Groups['name'].Success -and -not $found.Groups['dot'].Success)) {
+                throw [LdoFieldPathError]::new("cannot read the field path '$path' at character $($position + 1): $([LdoFieldPath]::Syntax)", $position + 1)
+            }
+            $steps.Add([LdoFieldPath]::Step($found))
+            $position += $found.Length
+        }
+        if ($steps.Count -eq 0) { throw [LdoFieldPathError]::new("the field path is empty: $([LdoFieldPath]::Syntax)", 0) }
+        return $steps.ToArray()
+    }
+
+    static [LdoFieldStep] Step([System.Text.RegularExpressions.Match]$found) {
+        $step = [LdoFieldStep]::new()
+        if ($found.Groups['name'].Success) {
+            $step.Key = $found.Groups['name'].Value
+            $step.IsKey = $true
+        }
+        elseif ($found.Groups['index'].Success) {
+            $step.Index = [System.Numerics.BigInteger]::Parse($found.Groups['index'].Value, [System.Globalization.CultureInfo]::InvariantCulture)
+        }
+        elseif (-not $found.Groups['every'].Success) {
+            $quoted = if ($found.Groups['double'].Success) { $found.Groups['double'].Value } else { $found.Groups['single'].Value }
+            $step.Key = [regex]::Replace($quoted, '\\(.)', '$1', 'Singleline')
+            $step.IsKey = $true
+        }
+        return $step
+    }
+
+    # Every value the steps reach, in order. Where [] fans out, an item without the rest of
+    # the path is passed over; LdoFieldPathMissing says when nothing at all is there, and what is.
+    static [LdoFieldMatch[]] Resolve([object]$data, [LdoFieldStep[]]$steps) {
+        $found = [System.Collections.Generic.List[LdoFieldMatch]]::new()
+        $found.Add([LdoFieldMatch]::new('', $data))
+        for ($number = 0; $number -lt $steps.Count; $number++) {
+            $following = [System.Collections.Generic.List[LdoFieldMatch]]::new()
+            foreach ($current in $found) { $following.AddRange([LdoFieldPath]::Take($current, $steps[$number])) }
+            if ($following.Count -eq 0) {
+                $taken = $steps[0..$number]
+                throw [LdoFieldPathMissing]::new("nothing at $([LdoFieldPath]::Display($taken))", [LdoFieldPath]::WhatIsThere($found[0]))
+            }
+            $found = $following
+        }
+        $result = [LdoFieldMatch[]]::new($found.Count)
+        for ($i = 0; $i -lt $found.Count; $i++) {
+            $path = if ($found[$i].Path) { $found[$i].Path } else { '.' }
+            $result[$i] = [LdoFieldMatch]::new($path, $found[$i].Value)
+        }
+        return $result
+    }
+
+    # The steps written as a path, the way Parse reads it.
+    static [string] Display([LdoFieldStep[]]$steps) {
+        $path = ''
+        foreach ($step in $steps) {
+            if ($step.IsKey) { $path = [LdoFieldPath]::KeyPath($path, $step.Key) }
+            elseif ($null -ne $step.Index) { $path = "$path[$($step.Index)]" }
+            else { $path = "$path[]" }
+        }
+        if ($path) { return $path }
+        return '.'
+    }
+
+    static [LdoFieldMatch[]] Take([LdoFieldMatch]$current, [LdoFieldStep]$step) {
+        $value = $current.Value
+        if ($step.IsKey) {
+            if ($value -is [System.Collections.IDictionary] -and $value.Contains($step.Key)) {
+                return @([LdoFieldMatch]::new([LdoFieldPath]::KeyPath($current.Path, $step.Key), $value[$step.Key]))
+            }
+            return @()
+        }
+        if ($null -ne $step.Index) {
+            if ($value -is [System.Collections.IList]) {
+                $count = $value.Count
+                if (-$count -le $step.Index -and $step.Index -lt $count) {
+                    $position = [int]$step.Index
+                    if ($position -lt 0) { $position += $count }
+                    return @([LdoFieldMatch]::new("$($current.Path)[$position]", $value[$position]))
+                }
+            }
+            return @()
+        }
+        $each = [System.Collections.Generic.List[LdoFieldMatch]]::new()
+        if ($value -is [System.Collections.IList]) {
+            for ($i = 0; $i -lt $value.Count; $i++) { $each.Add([LdoFieldMatch]::new("$($current.Path)[$i]", $value[$i])) }
+        }
+        elseif ($value -is [System.Collections.IDictionary]) {
+            foreach ($key in $value.Keys) { $each.Add([LdoFieldMatch]::new([LdoFieldPath]::KeyPath($current.Path, [string]$key), $value[$key])) }
+        }
+        return $each.ToArray()
+    }
+
+    # The path followed by a key: alert.severity, or alert["odd.key"] for a key a plain name
+    # cannot spell. An empty path is the top of the document.
+    static [string] KeyPath([string]$path, [string]$key) {
+        if ([LdoFieldPath]::PlainKey.IsMatch($key)) {
+            if ($path) { return "$path.$key" }
+            return $key
+        }
+        $escaped = $key.Replace('\', '\\').Replace('"', '\"')
+        return $path + '["' + $escaped + '"]'
+    }
+
+    static [string] WhatIsThere([LdoFieldMatch]$match) {
+        $where = if ($match.Path) { "$($match.Path) is" } else { 'the document is' }
+        $value = $match.Value
+        if ($value -is [System.Collections.IDictionary]) {
+            if ($value.Count -eq 0) { return "$where an empty object" }
+            $keys = [string[]]@($value.Keys)
+            $shown = [System.Collections.Generic.List[string]]::new()
+            for ($i = 0; $i -lt [Math]::Min($keys.Count, [LdoFieldPath]::KeysShown); $i++) { $shown.Add([LdoFieldPath]::KeyPath('', $keys[$i])) }
+            $more = ''
+            if ($keys.Count -gt [LdoFieldPath]::KeysShown) { $more = " and $($keys.Count - [LdoFieldPath]::KeysShown) more" }
+            return "$where an object with: $($shown -join ', ')$more"
+        }
+        if ($value -is [System.Collections.IList]) {
+            if ($value.Count -eq 0) { return "$where an empty list" }
+            return "$where a list of $($value.Count): [0] to [$($value.Count - 1)], or [] for each"
+        }
+        $kind = 'a string'
+        if ($null -eq $value) { $kind = 'null' }
+        elseif ($value -is [bool]) { $kind = 'true or false' }
+        elseif ([LdoJsonData]::IsNumber($value)) { $kind = 'a number' }
+        return "$where $kind, with no keys or items"
+    }
+}
+
+class LdoJsonData {
+    # JSON values as PowerShell holds them: what kind each is, whether two are the same as JSON
+    # sees it, and other objects made into JSON's.
+    static [type[]]$Integers = @([int], [long], [System.Numerics.BigInteger], [short], [byte], [sbyte], [uint16], [uint32], [uint64])
+
+    static [bool] IsNumber([object]$value) {
+        if ($null -eq $value -or $value -is [bool]) { return $false }
+        return $value -is [double] -or $value -is [single] -or $value -is [decimal] -or [LdoJsonData]::IsInteger($value)
+    }
+
+    static [bool] IsInteger([object]$value) {
+        foreach ($type in [LdoJsonData]::Integers) { if ($value -is $type) { return $true } }
+        return $false
+    }
+
+    static [string] Kind([object]$value) {
+        if ($null -eq $value) { return 'null' }
+        if ($value -is [bool]) { return 'boolean' }
+        if ([LdoJsonData]::IsNumber($value)) { return 'number' }
+        if ($value -is [string]) { return 'string' }
+        if ($value -is [System.Collections.IDictionary]) { return 'object' }
+        if ($value -is [System.Collections.IList]) { return 'array' }
+        return 'other'
+    }
+
+    # Whether two values are equal as JSON sees it: numbers by value, true never 1, objects
+    # whatever their key order, strings exactly.
+    static [bool] Same([object]$left, [object]$right) {
+        $kind = [LdoJsonData]::Kind($left)
+        if ($kind -cne [LdoJsonData]::Kind($right)) { return $false }
+        switch -CaseSensitive ($kind) {
+            'null' { return $true }
+            'boolean' { return $left -eq $right }
+            'number' { return [LdoJsonData]::SameNumber($left, $right) }
+            'string' { return [string]::Equals([string]$left, [string]$right) }  # ordinal: -ceq ignores control characters
+            'object' {
+                if ($left.Count -ne $right.Count) { return $false }
+                foreach ($key in $left.Keys) {
+                    if (-not $right.Contains($key) -or -not [LdoJsonData]::Same($left[$key], $right[$key])) { return $false }
+                }
+                return $true
+            }
+            'array' {
+                if ($left.Count -ne $right.Count) { return $false }
+                for ($i = 0; $i -lt $left.Count; $i++) {
+                    if (-not [LdoJsonData]::Same($left[$i], $right[$i])) { return $false }
+                }
+                return $true
+            }
+        }
+        return [object]::Equals($left, $right)
+    }
+
+    # Numbers compared exactly, as Python compares an int and a float: 1 and 1.0 are the same,
+    # and a big integer is not the same as the float nearest it.
+    static [bool] SameNumber([object]$left, [object]$right) {
+        $leftWhole = [LdoJsonData]::Whole($left)
+        $rightWhole = [LdoJsonData]::Whole($right)
+        if ($null -ne $leftWhole -and $null -ne $rightWhole) { return $leftWhole -eq $rightWhole }
+        if ($null -ne $leftWhole -or $null -ne $rightWhole) { return $false }
+        return [double]$left -eq [double]$right
+    }
+
+    # A number as a BigInteger when it is a whole one (1.0 is), or null.
+    static [object] Whole([object]$value) {
+        if ([LdoJsonData]::IsInteger($value)) { return [System.Numerics.BigInteger]$value }
+        $real = [double]$value
+        if ([double]::IsNaN($real) -or [double]::IsInfinity($real) -or [Math]::Floor($real) -ne $real) { return $null }
+        return [System.Numerics.BigInteger]::new($real)
+    }
+
+    # Any object as JSON's: dictionaries and PSCustomObjects as ordered, case-sensitive
+    # dictionaries, lists as arrays, all the way down.
+    static [object] Convert([object]$value) {
+        if ($null -eq $value) { return $null }
+        if ($value -is [string] -or $value -is [bool] -or [LdoJsonData]::IsNumber($value)) { return $value }
+        if ($value -is [System.Collections.IDictionary]) {
+            $result = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
+            foreach ($key in $value.Keys) { $result[[string]$key] = [LdoJsonData]::Convert($value[$key]) }
+            return $result
+        }
+        if ($value -is [System.Management.Automation.PSCustomObject]) {
+            $result = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
+            foreach ($property in $value.PSObject.Properties) { $result[$property.Name] = [LdoJsonData]::Convert($property.Value) }
+            return $result
+        }
+        if ($value -is [System.Collections.IEnumerable]) {
+            $items = [System.Collections.Generic.List[object]]::new()
+            foreach ($item in $value) { $items.Add([LdoJsonData]::Convert($item)) }
+            return $items.ToArray()
+        }
+        return $value
+    }
+}
+
+class LdoJsonChange {
+    # One thing a document changed: Kind is added (Before is null), changed, or removed (After
+    # is null). Document counts from 1, the base.
+    [string]$Path
+    [string]$Kind
+    [object]$Before
+    [object]$After
+    [int]$Document
+
+    LdoJsonChange([string]$path, [string]$kind, [object]$before, [object]$after, [int]$document) {
+        $this.Path = $path
+        $this.Kind = $kind
+        $this.Before = $before
+        $this.After = $after
+        $this.Document = $document
+    }
+}
+
+class LdoJsonMergeError : System.ArgumentException {
+    # Merging that cannot be done. Reason names which: nothing-to-merge, lists-with-patch,
+    # bad-lists or strict, when Unknown lists the keys a later document added (or deleted)
+    # that the document so far had not got.
+    [string]$Reason
+    [LdoJsonChange[]]$Unknown = @()
+
+    LdoJsonMergeError([string]$reason, [string]$message) : base($message) {
+        $this.Reason = $reason
+    }
+}
+
+class LdoJsonMerger {
+    # Merging documents left to right, deeply or as a merge patch (RFC 7396): core.json_merge.
+    static [string[]]$ListModes = @('replace', 'append', 'unique', 'by-key')
+
+    [string]$ListMode = 'replace'
+    [string]$ListKey
+    [int]$Document = 1
+    [System.Collections.Generic.List[LdoJsonChange]]$Changes = [System.Collections.Generic.List[LdoJsonChange]]::new()
+    [System.Collections.Generic.List[LdoJsonChange]]$Unknown = [System.Collections.Generic.List[LdoJsonChange]]::new()
+
+    # replace, append, unique or by-key=FIELD, as typed, into the mode and its key.
+    static [string[]] ParseLists([string]$text) {
+        $equals = $text.IndexOf([char]'=')
+        $mode = if ($equals -ge 0) { $text.Substring(0, $equals) } else { $text }
+        $key = if ($equals -ge 0) { $text.Substring($equals + 1) } else { '' }
+        # Compared ordinally: PowerShell's -ceq and -ccontains ignore control characters.
+        if ([string]::Equals($mode, 'by-key') -and $key -cmatch '\A[^\s.\[\]"''=]+\z') { return @('by-key', $key) }
+        if ([Array]::IndexOf([LdoJsonMerger]::ListModes, $mode) -ge 0 -and -not [string]::Equals($mode, 'by-key') -and $equals -lt 0) { return @($mode, '') }
+        throw [LdoJsonMergeError]::new('bad-lists', "cannot merge lists by '$text': use replace, append, unique, or by-key=FIELD (such as by-key=name)")
+    }
+
+    # The documents merged; Changes holds what each document after the base changed.
+    [object] Merge([object[]]$documents, [bool]$patch, [bool]$strict) {
+        if ($documents.Count -eq 0) { throw [LdoJsonMergeError]::new('nothing-to-merge', 'there is nothing to merge') }
+        if ($patch -and $this.ListMode -cne 'replace') {
+            throw [LdoJsonMergeError]::new('lists-with-patch', "a merge patch always replaces lists, so lists cannot be merged by $($this.ListMode)")
+        }
+        $result = $documents[0]
+        for ($number = 1; $number -lt $documents.Count; $number++) {
+            $this.Document = $number + 1
+            if ($patch) { $result = $this.Patch($result, $documents[$number], '') }
+            else { $result = $this.Deep($result, $documents[$number], '') }
+        }
+        if ($strict -and $this.Unknown.Count -gt 0) {
+            $paths = foreach ($change in $this.Unknown) { "$($change.Path) (document $($change.Document))" }
+            $refused = [LdoJsonMergeError]::new('strict', "$($this.Unknown.Count) key(s) the documents before had not got: $($paths -join ', ')")
+            $refused.Unknown = $this.Unknown.ToArray()
+            throw $refused
+        }
+        return $result
+    }
+
+    [object] Deep([object]$target, [object]$value, [string]$path) {
+        if ($target -is [System.Collections.IDictionary] -and $value -is [System.Collections.IDictionary]) {
+            $result = [LdoJsonMerger]::Copy($target)
+            foreach ($key in $value.Keys) {
+                $where = [LdoFieldPath]::KeyPath($path, [string]$key)
+                if ($result.Contains($key)) {
+                    $result[$key] = $this.Deep($result[$key], $value[$key], $where)
+                }
+                else {
+                    $this.Added($where, $value[$key])
+                    $result[$key] = $value[$key]
+                }
+            }
+            return $result
+        }
+        if ($target -is [System.Collections.IList] -and $value -is [System.Collections.IList] -and $this.ListMode -cne 'replace') {
+            return $this.Lists($target, $value, $path)
+        }
+        return $this.Replaced($target, $value, $path)
+    }
+
+    [object] Patch([object]$target, [object]$value, [string]$path) {
+        if ($value -isnot [System.Collections.IDictionary]) { return $this.Replaced($target, $value, $path) }
+        if ($target -isnot [System.Collections.IDictionary]) { return $this.Replaced($target, [LdoJsonMerger]::WithoutNulls($value), $path) }
+        $result = [LdoJsonMerger]::Copy($target)
+        foreach ($key in $value.Keys) {
+            $where = [LdoFieldPath]::KeyPath($path, [string]$key)
+            $item = $value[$key]
+            if ($null -eq $item) {
+                if ($result.Contains($key)) {
+                    $this.Record($where, 'removed', $result[$key], $null)
+                    $result.Remove($key)
+                }
+                else {
+                    $this.Unknown.Add([LdoJsonChange]::new($where, 'removed', $null, $null, $this.Document))
+                }
+            }
+            elseif ($result.Contains($key)) {
+                $result[$key] = $this.Patch($result[$key], $item, $where)
+            }
+            else {
+                $result[$key] = [LdoJsonMerger]::WithoutNulls($item)
+                $this.Added($where, $result[$key])
+            }
+        }
+        return $result
+    }
+
+    [object] Lists([System.Collections.IList]$target, [System.Collections.IList]$value, [string]$path) {
+        if ($this.ListMode -ceq 'by-key') { return $this.ByKey($target, $value, $path) }
+        $result = [System.Collections.Generic.List[object]]::new()
+        foreach ($item in $target) { $result.Add($item) }
+        foreach ($item in $value) {
+            if ($this.ListMode -ceq 'append' -or -not [LdoJsonMerger]::Holds($result, $item)) { $result.Add($item) }
+        }
+        $merged = $result.ToArray()
+        if ($merged.Count -ne $target.Count) { $this.Record($path, 'changed', $target, $merged) }
+        return $merged
+    }
+
+    [object] ByKey([System.Collections.IList]$target, [System.Collections.IList]$value, [string]$path) {
+        $result = [System.Collections.Generic.List[object]]::new()
+        foreach ($item in $target) { $result.Add($item) }
+        foreach ($item in $value) {
+            $position = $this.Match($result, $item)
+            if ($position -lt 0) {
+                $this.Record("$path[$($result.Count)]", 'added', $null, $item)
+                $result.Add($item)
+            }
+            else {
+                $result[$position] = $this.Deep($result[$position], $item, "$path[$position]")
+            }
+        }
+        return $result.ToArray()
+    }
+
+    # Where an object with the same key field as the item is, or -1.
+    [int] Match([System.Collections.Generic.List[object]]$items, [object]$item) {
+        $key = $this.ListKey
+        if ($item -isnot [System.Collections.IDictionary] -or -not $item.Contains($key)) { return -1 }
+        for ($i = 0; $i -lt $items.Count; $i++) {
+            $existing = $items[$i]
+            if ($existing -is [System.Collections.IDictionary] -and $existing.Contains($key) -and [LdoJsonData]::Same($existing[$key], $item[$key])) {
+                return $i
+            }
+        }
+        return -1
+    }
+
+    [object] Replaced([object]$target, [object]$value, [string]$path) {
+        # An equal value (1.0 for 1) changes nothing, so the document keeps its own spelling.
+        if ([LdoJsonData]::Same($target, $value)) { return $target }
+        $this.Record($path, 'changed', $target, $value)
+        return $value
+    }
+
+    [void] Added([string]$path, [object]$value) {
+        $this.Unknown.Add($this.Record($path, 'added', $null, $value))
+    }
+
+    [LdoJsonChange] Record([string]$path, [string]$kind, [object]$before, [object]$after) {
+        if (-not $path) { $path = '.' }
+        $change = [LdoJsonChange]::new($path, $kind, $before, $after, $this.Document)
+        $this.Changes.Add($change)
+        return $change
+    }
+
+    static [bool] Holds([System.Collections.Generic.List[object]]$items, [object]$item) {
+        foreach ($kept in $items) { if ([LdoJsonData]::Same($item, $kept)) { return $true } }
+        return $false
+    }
+
+    static [System.Collections.Specialized.OrderedDictionary] Copy([System.Collections.IDictionary]$value) {
+        $result = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
+        foreach ($key in $value.Keys) { $result[[string]$key] = $value[$key] }
+        return $result
+    }
+
+    # What a merge patch makes of a value where there was nothing: an object loses its null
+    # members, however deep (RFC 7396 applies it to an empty object).
+    static [object] WithoutNulls([object]$value) {
+        if ($value -isnot [System.Collections.IDictionary]) { return $value }
+        $result = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
+        foreach ($key in $value.Keys) {
+            if ($null -ne $value[$key]) { $result[[string]$key] = [LdoJsonMerger]::WithoutNulls($value[$key]) }
+        }
+        return $result
+    }
+}
+
+# Reading files and text ---------------------------------------------------------------------
+
+function Read-LdoJsonFile {
+    # Internal: a file's text, decoded as UTF-8 strictly, with any byte order mark kept.
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "no such file: $Path" }
+    try {
+        $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $Path).ProviderPath)
+        return [System.Text.UTF8Encoding]::new($false, $true).GetString($bytes)
+    }
+    catch {
+        throw "cannot read ${Path}: $($_.Exception.Message)"
+    }
+}
+
+function Read-LdoJsonDocument {
+    # Internal: the documents in some text, repaired and expanded as asked, each repair and
+    # warning logged as "label:line:column: message". Errors say where, and what -Repair fixes.
+    [OutputType([object[]])]
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Text,
+        [Parameter(Mandatory)][string]$Label,
+        [switch]$Repair,
+        [switch]$Expand
+    )
+
+    try {
+        $parsed = [LdoJsonText]::Parse($Text, [bool]$Repair)
+    }
+    catch {
+        $cause = [LdoJsonText]::Cause($_.Exception)
+        if ($cause -isnot [LdoJsonError]) { throw }
+        throw (New-LdoJsonError -Exception $cause -Label $Label)
+    }
+    foreach ($note in $parsed.Notes) {
+        $level = if ($note.Severity -ceq 'fixed') { 'INFO' } else { 'WARN' }
+        Write-LdoLog -Level $level -Message "${Label}:$($note.Line):$($note.Column): $($note.Message)"
+    }
+    $documents = $parsed.Documents
+    if ($Expand) {
+        $counter = [int[]]@(0)
+        $documents = [LdoJsonText]::Expand($documents, $counter)
+        if ($counter[0] -gt 0) { Write-LdoLog -Level INFO -Message "${Label}: expanded $($counter[0]) string(s) holding JSON" }
+    }
+    return , [object[]]$documents
+}
+
+function New-LdoJsonError {
+    # Internal: a not-JSON error as the caller sees it: where, and what -Repair would fix.
+    [OutputType([System.FormatException])]
+    param([Parameter(Mandatory)]$Exception, [Parameter(Mandatory)][string]$Label)
+
+    $message = "${Label}: $($Exception.Message)"
+    if ($Exception.Repairable.Count -gt 0) {
+        $kinds = ($Exception.Repairable | ForEach-Object { [LdoJsonText]::Repairable[$_] }) -join ', '
+        if ($Exception.Complete) {
+            $message += " (-Repair fixes $kinds, and notes each fix)"
+        }
+        else {
+            $message += " (-Repair fixes $kinds, but more than that is wrong: Test-LdoJson lists it all)"
+        }
+    }
+    $result = [LdoJsonError]::new($message)
+    $result.Repairable = $Exception.Repairable
+    $result.Complete = $Exception.Complete
+    $result.Empty = $Exception.Empty
+    return $result
+}
+
+function Get-LdoJsonSource {
+    # Internal: what to read, as label and text: a file, or the content given.
+    [OutputType([pscustomobject])]
+    param([string]$Path, [string[]]$Content)
+
+    if ($Path) { return [pscustomobject]@{ Label = $Path; Text = (Read-LdoJsonFile -Path $Path) } }
+    return [pscustomobject]@{ Label = 'content'; Text = ($Content -join "`n") }
+}
+
+# Public ------------------------------------------------------------------------------------
+
+function ConvertFrom-LdoJson {
+    <#
+    .SYNOPSIS
+        Reads JSON strictly, or repaired, into ordered, case-sensitive objects.
+
+    .DESCRIPTION
+        Reads one JSON document, or several one after another (JSON Lines, or pretty-printed
+        documents back to back), and writes each to the pipeline as one object. Unlike
+        ConvertFrom-Json it keeps JSON as it is: objects are ordered dictionaries whose keys
+        are case-sensitive (so "a" and "A" are two keys, not an error), strings stay strings
+        (no dates), and numbers are [long], [System.Numerics.BigInteger] or [double], so a
+        big number keeps every digit. NaN and Infinity, which JSON cannot hold, are refused.
+
+        Text that is nearly JSON is refused, saying where it broke and whether -Repair would
+        fix it. -Repair fixes what people paste and tools half-write: comments, trailing
+        commas, single-quoted strings, unquoted keys, Python's True, False and None,
+        JavaScript's undefined, NaN and Infinity (as null), and documents run together on
+        one line. Each fix is logged with its line and column, and so is a key given twice.
+
+        The twin of the ldo CLI's ldo json show: both meet the same shared cases.
+
+    .PARAMETER Path
+        A JSON or JSON Lines file.
+
+    .PARAMETER Content
+        JSON text, or lines of it from the pipeline (Get-Content), which are joined.
+
+    .PARAMETER Repair
+        Fix comments, trailing commas, single quotes, unquoted keys, True, False, None,
+        undefined, NaN, Infinity and documents run together first, logging each fix.
+
+    .PARAMETER Expand
+        Unpack strings that hold a JSON object or array (a Logic App's definition, often)
+        into what they hold, however deep.
+
+    .EXAMPLE
+        ConvertFrom-LdoJson -Path ./export.json -Expand
+
+    .EXAMPLE
+        Get-Clipboard | ConvertFrom-LdoJson -Repair | ConvertTo-LdoYaml
+
+    .OUTPUTS
+        System.Object
+    #>
+    [CmdletBinding(DefaultParameterSetName = 'Path')]
+    [OutputType([object])]
+    param(
+        [Parameter(Mandatory, ParameterSetName = 'Path', Position = 0)][ValidateNotNullOrEmpty()][string]$Path,
+        [Parameter(Mandatory, ParameterSetName = 'Content', ValueFromPipeline)][AllowEmptyString()][string[]]$Content,
+        [switch]$Repair,
+        [switch]$Expand
+    )
+
+    begin { $lines = [System.Collections.Generic.List[string]]::new() }
+    process { if ($PSCmdlet.ParameterSetName -eq 'Content') { $lines.AddRange($Content) } }
+    end {
+        $source = Get-LdoJsonSource -Path $Path -Content $lines
+        $documents = Read-LdoJsonDocument -Text $source.Text -Label $source.Label -Repair:$Repair -Expand:$Expand
+        foreach ($document in $documents) { $PSCmdlet.WriteObject($document, $false) }
+    }
+}
+
+function Repair-LdoJson {
+    <#
+    .SYNOPSIS
+        Repairs text that is nearly JSON, and returns the JSON text.
+
+    .DESCRIPTION
+        Fixes what people paste and tools half-write, keeping everything else as written
+        (spacing, order, numbers): comments are removed, trailing commas dropped,
+        single-quoted strings double-quoted, unquoted keys quoted, Python's True, False and
+        None and JavaScript's undefined written as JSON's, NaN and Infinity written as null,
+        and documents run together on one line put one to a line. Nothing inside a string is
+        touched. Each fix is logged with its line and column.
+
+        Throws if the text is still not JSON once repaired, saying where. Test-LdoJson lists
+        every problem at once.
+
+    .PARAMETER Path
+        A file of nearly JSON.
+
+    .PARAMETER Content
+        Nearly JSON text, or lines of it from the pipeline, which are joined.
+
+    .EXAMPLE
+        Repair-LdoJson -Path ./settings.jsonc | Set-Content ./settings.json
+
+    .EXAMPLE
+        Get-Clipboard | Repair-LdoJson
+
+    .OUTPUTS
+        System.String
+    #>
+    [CmdletBinding(DefaultParameterSetName = 'Path')]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory, ParameterSetName = 'Path', Position = 0)][ValidateNotNullOrEmpty()][string]$Path,
+        [Parameter(Mandatory, ParameterSetName = 'Content', ValueFromPipeline)][AllowEmptyString()][string[]]$Content
+    )
+
+    begin { $lines = [System.Collections.Generic.List[string]]::new() }
+    process { if ($PSCmdlet.ParameterSetName -eq 'Content') { $lines.AddRange($Content) } }
+    end {
+        $source = Get-LdoJsonSource -Path $Path -Content $lines
+        try {
+            $parsed = [LdoJsonText]::Parse($source.Text, $true)
+        }
+        catch {
+            $cause = [LdoJsonText]::Cause($_.Exception)
+            if ($cause -isnot [LdoJsonError]) { throw }
+            throw (New-LdoJsonError -Exception $cause -Label $source.Label)
+        }
+        foreach ($note in $parsed.Notes) {
+            $level = if ($note.Severity -ceq 'fixed') { 'INFO' } else { 'WARN' }
+            Write-LdoLog -Level $level -Message "$($source.Label):$($note.Line):$($note.Column): $($note.Message)"
+        }
+        return $parsed.Text
+    }
+}
+
+function Test-LdoJson {
+    <#
+    .SYNOPSIS
+        Checks JSON for what stops it being JSON, and what its readers lose or refuse.
+
+    .DESCRIPTION
+        Lists each problem with its file, line and column. Errors: comments, trailing commas,
+        single quotes, unquoted keys, True, False, None and undefined, NaN and Infinity,
+        documents run together on one line (all of which -Repair fixes), and anything else
+        that is not JSON. Warnings: a key given twice (readers keep one, most often the last,
+        and say nothing), keys that differ only in case (ConvertFrom-Json refuses them), and
+        a byte order mark (Python's json and Go's encoding/json refuse it).
+
+        The twin of the ldo CLI's ldo json check: both meet the same shared cases.
+
+    .PARAMETER Path
+        JSON files, or folders (every .json file under each).
+
+    .PARAMETER Content
+        JSON text to check.
+
+    .PARAMETER Quiet
+        Return $true when there is no error (and, with -Strict, no warning), instead of the
+        problems.
+
+    .PARAMETER Strict
+        With -Quiet, count warnings as failures too.
+
+    .EXAMPLE
+        Test-LdoJson -Path ./exports | Format-Table
+
+    .EXAMPLE
+        if (-not (Test-LdoJson -Path ./rule.json -Quiet -Strict)) { throw 'rule.json needs attention' }
+
+    .OUTPUTS
+        System.Management.Automation.PSCustomObject, or System.Boolean with -Quiet
+    #>
+    [CmdletBinding(DefaultParameterSetName = 'Path')]
+    [OutputType([pscustomobject], [bool])]
+    param(
+        [Parameter(Mandatory, ParameterSetName = 'Path', Position = 0, ValueFromPipelineByPropertyName)]
+        [Alias('FullName')][ValidateNotNullOrEmpty()][string[]]$Path,
+        [Parameter(Mandatory, ParameterSetName = 'Content')][AllowEmptyString()][string]$Content,
+        [switch]$Quiet,
+        [switch]$Strict
+    )
+
+    begin { $found = [System.Collections.Generic.List[object]]::new() }
+    process {
+        $sources = if ($PSCmdlet.ParameterSetName -eq 'Content') {
+            [pscustomobject]@{ Label = 'content'; Text = $Content }
+        }
+        else {
+            foreach ($file in (Get-LdoJsonFileList -Path $Path)) { [pscustomobject]@{ Label = $file; Text = (Read-LdoJsonFile -Path $file) } }
+        }
+        foreach ($source in $sources) {
+            foreach ($note in [LdoJsonText]::Check($source.Text)) {
+                $found.Add([pscustomobject]@{
+                        File = $source.Label
+                        Line = $note.Line
+                        Column = $note.Column
+                        Severity = $note.Severity
+                        Rule = $note.Rule
+                        Message = $note.Message
+                    })
+            }
+        }
+    }
+    end {
+        if (-not $Quiet) { return $found.ToArray() }
+        $failing = @($found | Where-Object { $_.Severity -ceq 'error' -or ($Strict -and $_.Severity -ceq 'warning') })
+        return $failing.Count -eq 0
+    }
+}
+
+function Get-LdoJsonFileList {
+    # Internal: each path, with a folder standing for every .json file under it, sorted.
+    [OutputType([string[]])]
+    param([Parameter(Mandatory)][string[]]$Path)
+
+    $files = foreach ($item in $Path) {
+        if (Test-Path -LiteralPath $item -PathType Container) {
+            $inside = @(Get-ChildItem -LiteralPath $item -Recurse -File -Filter '*.json' | Sort-Object FullName | ForEach-Object FullName)
+            if ($inside.Count -eq 0) { throw "no .json files under $item" }
+            $inside
+        }
+        else {
+            $item
+        }
+    }
+    return , [string[]]@($files)
+}
+
+function Get-LdoJsonValue {
+    <#
+    .SYNOPSIS
+        Gets values out of JSON by path, ready to use or pipe on.
+
+    .DESCRIPTION
+        Reads JSON (as ConvertFrom-LdoJson does) and returns what a path names in each
+        document: alert.severity, items[0], items[-1] (the last), items[].name (each item's),
+        ["key.with.dots"] for a key a plain name cannot spell, or . for all of it. A string
+        comes back as it is, so Get-LdoJsonValue rule.json query gives the query itself.
+        When nothing is there, the error says what is: the keys of the object, or the length
+        of the list.
+
+        The twin of the ldo CLI's ldo json get: both read paths the same way, by the same
+        shared cases.
+
+    .PARAMETER Path
+        A JSON file.
+
+    .PARAMETER Content
+        JSON text.
+
+    .PARAMETER InputObject
+        Objects already read (ConvertFrom-LdoJson's, ConvertFrom-Json's, or hashtables).
+
+    .PARAMETER Field
+        The path to get, such as alert.mitre[].tactic.
+
+    .PARAMETER Repair
+        Repair the JSON first, as ConvertFrom-LdoJson -Repair does.
+
+    .PARAMETER Expand
+        Unpack strings holding JSON first, so the path can reach inside them.
+
+    .PARAMETER Detailed
+        Return each value with the path that names it alone (alert.mitre[1].tactic), and its
+        file, instead of the values alone.
+
+    .EXAMPLE
+        Get-LdoJsonValue -Path ./rule.json -Field query
+
+    .EXAMPLE
+        Get-LdoJsonValue -Path ./export.json -Field 'properties.definition.actions' -Expand -Detailed
+
+    .OUTPUTS
+        System.Object
+    #>
+    [CmdletBinding(DefaultParameterSetName = 'Path')]
+    [OutputType([object])]
+    param(
+        [Parameter(Mandatory, ParameterSetName = 'Path', Position = 0)][ValidateNotNullOrEmpty()][string]$Path,
+        [Parameter(Mandatory, ParameterSetName = 'Content')][AllowEmptyString()][string]$Content,
+        [Parameter(Mandatory, ParameterSetName = 'InputObject', ValueFromPipeline)][AllowNull()]$InputObject,
+        [Parameter(Mandatory, Position = 1)][ValidateNotNull()][string]$Field,
+        [switch]$Repair,
+        [switch]$Expand,
+        [switch]$Detailed
+    )
+
+    begin {
+        $steps = ConvertTo-LdoFieldStep -Field $Field
+        $documents = [System.Collections.Generic.List[object]]::new()
+        $label = $null
+    }
+    process {
+        if ($PSCmdlet.ParameterSetName -eq 'InputObject') { $documents.Add([LdoJsonData]::Convert($InputObject)) }
+    }
+    end {
+        if ($PSCmdlet.ParameterSetName -ne 'InputObject') {
+            $source = Get-LdoJsonSource -Path $Path -Content $Content
+            $label = $source.Label
+            $documents.AddRange([object[]](Read-LdoJsonDocument -Text $source.Text -Label $label -Repair:$Repair -Expand:$Expand))
+        }
+        elseif ($Expand) {
+            $documents = [System.Collections.Generic.List[object]]::new([object[]][LdoJsonText]::Expand($documents.ToArray(), [int[]]@(0)))
+        }
+        foreach ($match in (Find-LdoJsonMatch -Document $documents.ToArray() -Step $steps)) {
+            if ($Detailed) { [pscustomobject]@{ File = $label; Path = $match.Path; Value = $match.Value } }
+            else { $PSCmdlet.WriteObject($match.Value, $false) }
+        }
+    }
+}
+
+function ConvertTo-LdoFieldStep {
+    # Internal: a field path's steps, or an error saying where it cannot be read.
+    [OutputType([object[]])]
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Field)
+
+    try {
+        return , [LdoFieldPath]::Parse($Field)
+    }
+    catch {
+        $cause = [LdoJsonText]::Cause($_.Exception)
+        if ($cause -isnot [LdoFieldPathError]) { throw }
+        throw [System.ArgumentException]::new($cause.Message, 'Field')
+    }
+}
+
+function Find-LdoJsonMatch {
+    # Internal: what the steps reach in each document. Nothing in one of several documents is
+    # passed over; nothing in any is an error, saying what is there.
+    [OutputType([object[]])]
+    param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Document, [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Step)
+
+    $found = [System.Collections.Generic.List[object]]::new()
+    $missing = $null
+    foreach ($item in $Document) {
+        try {
+            $found.AddRange([LdoFieldPath]::Resolve($item, [LdoFieldStep[]]$Step))
+        }
+        catch {
+            $cause = [LdoJsonText]::Cause($_.Exception)
+            if ($cause -isnot [LdoFieldPathMissing]) { throw }
+            if ($null -eq $missing) { $missing = $cause }
+        }
+    }
+    if ($found.Count -eq 0 -and $null -ne $missing) {
+        throw [System.Collections.Generic.KeyNotFoundException]::new("$($missing.Message): $($missing.Hint)")
+    }
+    return , $found.ToArray()
+}
+
+function Merge-LdoJson {
+    <#
+    .SYNOPSIS
+        Merges JSON documents into one: a base, and each document after it laid over it.
+
+    .DESCRIPTION
+        A deep merge by default: an object laid over an object merges key by key, all the
+        way down, and anything else the later document has wins, a list whole unless -Lists
+        says otherwise; null sets null. With -Patch it is a merge patch (RFC 7396), the
+        PATCH body of Azure's REST guidelines and kubectl patch --type merge: null deletes a
+        key, and a list is always replaced. Either way keys are case-sensitive, the base's
+        keys keep their order and new ones follow, and a value laid over an equal one (1.0
+        over 1) is no change.
+
+        -Strict refuses a key a later document adds that nothing before it had, or deletes
+        when it is not there: a misspelt key otherwise adds itself, and the change it meant
+        never happens. -Changes returns what each document added, changed and removed
+        instead of the result.
+
+        The twin of the ldo CLI's ldo json merge: both meet the same shared cases.
+
+    .PARAMETER Path
+        JSON files in the order they apply: the first is the base. A file holding several
+        documents gives each in turn.
+
+    .PARAMETER InputObject
+        Documents already read, in order: ConvertFrom-LdoJson's, ConvertFrom-Json's, or
+        hashtables. Piped, each object is a document; given as a parameter
+        (-InputObject $base, $prod), each item of the list is.
+
+    .PARAMETER Patch
+        Merge as a merge patch (RFC 7396): null deletes a key, and lists are replaced.
+
+    .PARAMETER Lists
+        What a list laid over a list does in a deep merge: replace (the default), append,
+        unique (append only what is not already there), or by-key=FIELD (merge items whose
+        FIELD matches, such as by-key=name, and add the rest).
+
+    .PARAMETER Strict
+        Refuse a key a later document adds, or deletes, that nothing before it had.
+
+    .PARAMETER Changes
+        Return each change (Path, Change, From, To, Document, File) instead of the result.
+
+    .PARAMETER Repair
+        Repair each file first, as ConvertFrom-LdoJson -Repair does.
+
+    .PARAMETER Expand
+        Unpack strings holding JSON in each document first.
+
+    .EXAMPLE
+        Merge-LdoJson -Path ./rule.json, ./prod.json -Strict | ConvertTo-Json -Depth 100
+
+    .EXAMPLE
+        Merge-LdoJson -Path ./base.json, ./prod.json -Lists by-key=name -Changes | Format-Table
+
+    .OUTPUTS
+        System.Object
+    #>
+    [CmdletBinding(DefaultParameterSetName = 'Path')]
+    [OutputType([object], [object[]], [pscustomobject])]
+    param(
+        [Parameter(Mandatory, ParameterSetName = 'Path', Position = 0)][ValidateNotNullOrEmpty()][string[]]$Path,
+        [Parameter(Mandatory, ParameterSetName = 'InputObject', ValueFromPipeline)][AllowNull()][AllowEmptyCollection()]$InputObject,
+        [switch]$Patch,
+        [ValidateNotNullOrEmpty()][string]$Lists = 'replace',
+        [switch]$Strict,
+        [switch]$Changes,
+        [switch]$Repair,
+        [switch]$Expand
+    )
+
+    begin {
+        $documents = [System.Collections.Generic.List[object]]::new()
+        $labels = [System.Collections.Generic.List[string]]::new()
+    }
+    process {
+        if ($PSCmdlet.ParameterSetName -ne 'InputObject') { return }
+        # Piped, each object is a document; given as a parameter, a list is the documents. Set
+        # in each branch: an if used as a value would unroll a document that is a list.
+        if (-not $MyInvocation.ExpectingInput -and $InputObject -is [array]) { $given = $InputObject }
+        else { $given = @(, $InputObject) }
+        foreach ($document in $given) {
+            $documents.Add([LdoJsonData]::Convert($document))
+            $labels.Add("document $($documents.Count)")
+        }
+    }
+    end {
+        if ($PSCmdlet.ParameterSetName -eq 'Path') { Add-LdoJsonMergeFile -Path $Path -Document $documents -Label $labels -Repair:$Repair -Expand:$Expand }
+        elseif ($Expand) { $documents = [System.Collections.Generic.List[object]]::new([object[]][LdoJsonText]::Expand($documents.ToArray(), [int[]]@(0))) }
+        $merger = [LdoJsonMerger]::new()
+        try {
+            $mode = [LdoJsonMerger]::ParseLists($Lists)
+            $merger.ListMode = $mode[0]
+            $merger.ListKey = $mode[1]
+            $merged = $merger.Merge($documents.ToArray(), [bool]$Patch, [bool]$Strict)
+        }
+        catch {
+            $cause = [LdoJsonText]::Cause($_.Exception)
+            if ($cause -isnot [LdoJsonMergeError]) { throw }
+            throw (New-LdoJsonMergeError -Exception $cause -Label $labels.ToArray())
+        }
+        if (-not $Changes) { return , $merged }
+        foreach ($change in $merger.Changes) {
+            [pscustomobject]@{
+                Path = $change.Path
+                Change = $change.Kind
+                From = $change.Before
+                To = $change.After
+                Document = $change.Document
+                File = $labels[$change.Document - 1]
+            }
+        }
+    }
+}
+
+function Add-LdoJsonMergeFile {
+    # Internal: every document in each file, in order, and what to call each: its file, and
+    # which document of that file when it holds several.
+    [OutputType([void])]
+    param(
+        [Parameter(Mandatory)][string[]]$Path,
+        [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Generic.List[object]]$Document,
+        [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Generic.List[string]]$Label,
+        [switch]$Repair,
+        [switch]$Expand
+    )
+
+    foreach ($file in $Path) {
+        if (Test-Path -LiteralPath $file -PathType Container) {
+            throw "$file is a folder: Merge-LdoJson takes files, in the order they apply"
+        }
+        $found = Read-LdoJsonDocument -Text (Read-LdoJsonFile -Path $file) -Label $file -Repair:$Repair -Expand:$Expand
+        for ($i = 0; $i -lt $found.Count; $i++) {
+            $Document.Add($found[$i])
+            $Label.Add($(if ($found.Count -eq 1) { $file } else { "$file (document $($i + 1))" }))
+        }
+    }
+}
+
+function New-LdoJsonMergeError {
+    # Internal: a merge refused, as the caller sees it: a strict refusal names each key with
+    # its file.
+    [OutputType([System.ArgumentException])]
+    param([Parameter(Mandatory)]$Exception, [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Label)
+
+    if ($Exception.Reason -cne 'strict') { return $Exception }
+    $lines = foreach ($change in $Exception.Unknown) {
+        $where = $Label[$change.Document - 1]
+        if ($change.Kind -ceq 'removed') { "${where}: deletes $($change.Path), which is not there" }
+        else { "${where}: adds $($change.Path), which nothing before had" }
+    }
+    $message = "$($Exception.Unknown.Count) key(s) the documents before had not got: $($lines -join '; '). Check each for spelling, or leave out -Strict to let them in"
+    $result = [LdoJsonMergeError]::new('strict', $message)
+    $result.Unknown = $Exception.Unknown
+    return $result
+}
