@@ -117,7 +117,17 @@ Merge-LdoJson -Path ./base.json, ./prod.json -Changes | Format-Table Path, Chang
 - `ConvertTo-LdoYaml` writes block-style YAML, quoting only what a YAML 1.1 or 1.2 reader could
   read as something else (`yes`, `12:30`, `2026-09-24`, `0x1F`), and keeping a multi-line string's
   ending exactly (`|-`, `|` or `|+`). It writes what `ldo json show --yaml` writes.
+- `Get-LdoYamlValue` gets values out of YAML by the same paths as `Get-LdoJsonValue`, with
+  nothing installed. It reads YAML as YAML 1.2 does, as yq and Terraform do (`yes`, `12:30` and
+  `2026-09-24` stay strings, `010` is ten), fills in anchors and `<<` merges, and refuses a custom
+  tag such as `!reference`, naming the line and column. It reads what `ldo yaml get` reads.
 - `ConvertFrom-LdoYaml` reads YAML through yq, or the powershell-yaml module
+
+```powershell
+# Every image a deployment runs, and each job's script after its anchors are filled in.
+Get-LdoYamlValue -Path ./deploy.yaml -Field 'spec.template.spec.containers[].image'
+Get-LdoYamlValue -Path ./.gitlab-ci.yml -Field 'build.script' -Detailed
+```
 
 ### Graph
 Resilient Microsoft Graph and Azure REST helpers.

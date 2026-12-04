@@ -207,6 +207,7 @@
         'Get-LdoTerraformStackFolders',
         'Get-LdoTraceContext',
         'Get-LdoUvPython',
+        'Get-LdoYamlValue',
         'Initialize-LdoVenv',
         'Install-LdoAzureCli',
         'Install-LdoCheckov',

@@ -1,9 +1,13 @@
 BeforeDiscovery {
     Import-Module (Join-Path $PSScriptRoot '..' 'LibreDevOpsHelpers' 'LibreDevOpsHelpers.psd1') -Force
-    # The shared cases (tests/shared, copied from ldo-cli): the ldo CLI writes the same YAML.
-    $script:yamlCases = foreach ($case in (ConvertFrom-LdoJson -Path (Join-Path $PSScriptRoot 'shared' 'yaml.json')).cases) {
-        @{ Name = $case.name; Case = $case }
+    # The shared cases (tests/shared, copied from ldo-cli): the ldo CLI writes the same YAML,
+    # and reads YAML the same way.
+    function Get-SharedCase([string]$Name) {
+        $file = Join-Path $PSScriptRoot 'shared' "$Name.json"
+        foreach ($case in (ConvertFrom-LdoJson -Path $file).cases) { @{ Name = $case.name; Case = $case } }
     }
+    $script:writeCases = @(Get-SharedCase yaml-write)
+    $script:readCases = @(Get-SharedCase yaml-read)
     $script:yamlReady = [bool](Get-Command yq -ErrorAction SilentlyContinue) -or
     [bool](Get-Module -ListAvailable powershell-yaml)
 }
@@ -11,10 +15,51 @@ BeforeDiscovery {
 BeforeAll {
     $manifest = Join-Path $PSScriptRoot '..' 'LibreDevOpsHelpers' 'LibreDevOpsHelpers.psd1'
     Import-Module $manifest -Force
+
+    # A value as the reading cases compare it: key order kept, numbers by value, true never 1,
+    # and a whole number never a float, since YAML types 10 and 10.0 apart.
+    function ConvertTo-TypedShape($Value) {
+        if ($null -eq $Value) { return 'null' }
+        if ($Value -is [bool]) { return "b:$Value" }
+        if ($Value -is [string]) { return 's:' + ($Value | ConvertTo-Json -Compress) }
+        if ($Value -is [System.Collections.IDictionary]) {
+            $parts = foreach ($key in $Value.Keys) { ($key | ConvertTo-Json -Compress) + '=' + (ConvertTo-TypedShape $Value[$key]) }
+            return '{' + ($parts -join ',') + '}'
+        }
+        if ($Value -is [System.Collections.IList]) {
+            $parts = foreach ($item in $Value) { ConvertTo-TypedShape $item }
+            return '[' + ($parts -join ',') + ']'
+        }
+        if ($Value -is [double]) {
+            if ($Value -eq 0) { return 'f:0' }  # -0.0 is 0.0, as Python compares them
+            return 'f:' + $Value.ToString('R', [cultureinfo]::InvariantCulture)
+        }
+        return 'i:' + $Value.ToString()
+    }
+
+    # What reading the text gives, in the cases' terms: the documents and the notes (each
+    # line:column:severity:rule), or the error as "rule line:column", or empty.
+    function Get-ReadOutcome([string]$Text) {
+        $yaml = (Get-Module LibreDevOpsHelpers).NestedModules | Where-Object Name -EQ 'LibreDevOpsHelpers.Yaml'
+        & $yaml {
+            param($Text)
+            try {
+                $parsed = [LdoYamlReader]::Parse($Text)
+                $notes = @(foreach ($note in $parsed.Notes) { "$($note.Line):$($note.Column):$($note.Severity):$($note.Rule)" })
+                [pscustomobject]@{ Documents = $parsed.Documents; Notes = $notes; Failure = $null }
+            }
+            catch {
+                $cause = [LdoYamlReader]::Cause($_.Exception)
+                if ($cause -isnot [LdoYamlError]) { throw }
+                $failure = if ([string]::Equals($cause.Rule, 'empty')) { 'empty' } else { "$($cause.Rule) $($cause.Line):$($cause.Column)" }
+                [pscustomobject]@{ Documents = $null; Notes = @(); Failure = $failure }
+            }
+        } $Text
+    }
 }
 
 Describe 'Yaml module surface' {
-    It 'exports the expected commands' -ForEach @('ConvertTo-LdoYaml', 'ConvertFrom-LdoYaml') {
+    It 'exports the expected commands' -ForEach @('ConvertTo-LdoYaml', 'ConvertFrom-LdoYaml', 'Get-LdoYamlValue') {
         Get-Command $_ -ErrorAction SilentlyContinue | Should -Not -BeNullOrEmpty
     }
 }
@@ -104,7 +149,7 @@ Describe 'ConvertTo-LdoYaml' {
 }
 
 Describe 'Shared cases: writing YAML' {
-    It '<Name>' -ForEach $yamlCases {
+    It '<Name>' -ForEach $writeCases {
         $written = ConvertFrom-LdoJson -Content $Case.json | ConvertTo-LdoYaml
         # Ordinal: Should -BeExactly, like -ceq, takes control characters for nothing.
         [string]::Equals($written, $Case.yaml) | Should -BeTrue -Because "it wrote:`n$written`nand the case wants:`n$($Case.yaml)"
@@ -134,3 +179,110 @@ Describe 'ConvertTo-LdoYaml quoting' {
     }
 }
 
+Describe 'Shared cases: reading YAML' {
+    It '<Name>' -ForEach $readCases {
+        $found = Get-ReadOutcome $Case.text
+        if ($Case.Contains('error')) {
+            $wanted = if ([string]::Equals($Case.error.rule, 'empty')) { 'empty' } else { "$($Case.error.rule) $($Case.error.line):$($Case.error.column)" }
+            $found.Failure | Should -BeExactly $wanted
+            return
+        }
+        $found.Failure | Should -BeNullOrEmpty
+        $notes = @(foreach ($note in $Case.notes) { "$($note[0]):$($note[1]):$($note[2]):$($note[3])" })
+        ($found.Notes -join ' ') | Should -BeExactly ($notes -join ' ')
+        # Ordinal throughout: Should -BeExactly, like -ceq, takes control characters for nothing.
+        if ($Case.Contains('written')) {
+            # What JSON cannot hold (.inf, .nan) is compared as the YAML written for it.
+            $written = ($found.Documents | ForEach-Object { ConvertTo-LdoYaml -InputObject $_ }) -join "---`n"
+            [string]::Equals($written, $Case.written) | Should -BeTrue -Because "it wrote:`n$written`nand the case wants:`n$($Case.written)"
+        }
+        else {
+            $read = ConvertTo-TypedShape $found.Documents
+            $wanted = ConvertTo-TypedShape $Case.documents
+            [string]::Equals($read, $wanted) | Should -BeTrue -Because "it read:`n$read`nand the case wants:`n$wanted"
+        }
+    }
+}
+
+Describe 'Reading YAML' {
+    # An error thrown deep inside used to unwind through every map and list it was in, and
+    # PowerShell runs out of stack doing that some 70 deep: the process ended.
+    It 'gives an error from 99 deep as itself: <Name>' -ForEach @(
+        @{ Name = 'flow'; Text = ('[' * 99) + '!Ref x' + (']' * 99); Wanted = 'tag 1:100' }
+        @{ Name = 'block'; Text = (-join (0..98 | ForEach-Object { (' ' * $_) + "k:`n" })) + (' ' * 99) + "v: !Ref x`n"; Wanted = 'tag 100:103' }
+    ) {
+        (Get-ReadOutcome $Text).Failure | Should -BeExactly $Wanted
+    }
+
+    It 'gives the first error, not one met while leaving' {
+        (Get-ReadOutcome "a:`n  - [!Ref x`n").Failure | Should -BeExactly 'tag 2:6'
+    }
+}
+
+Describe 'Get-LdoYamlValue' {
+    BeforeAll {
+        $pipeline = Join-Path $TestDrive 'pipeline.yml'
+        $text = "# Shared by every job.`ndefaults: &defaults`n  image: alpine:3`n  retry: 2`njobs:`n" +
+        "  - name: build`n    <<: *defaults`n    on: yes`n  - name: test`n    <<: *defaults`n    retry: 0`n    at: 12:30`n"
+        Set-Content -LiteralPath $pipeline -Value $text -NoNewline
+    }
+
+    It 'gives text as it is, and values typed as YAML 1.2 types them' {
+        Get-LdoYamlValue -Path $pipeline -Field 'jobs[].name' | Should -Be @('build', 'test')
+        Get-LdoYamlValue -Path $pipeline -Field 'jobs[0].on' | Should -BeExactly 'yes'
+        Get-LdoYamlValue -Path $pipeline -Field 'jobs[1].at' | Should -BeExactly '12:30'
+        Get-LdoYamlValue -Path $pipeline -Field 'jobs[1].retry' | Should -BeOfType [long]
+    }
+
+    It 'fills in merges, the map''s own keys winning' {
+        $job = Get-LdoYamlValue -Path $pipeline -Field 'jobs[-1]'
+        @($job.Keys) | Should -Be @('name', 'image', 'retry', 'at')
+        $job['retry'] | Should -Be 0
+    }
+
+    It 'gives a list whole, and looks in each document' {
+        $list = @(Get-LdoYamlValue -Content "a: [1, 2]`n" -Field a)
+        $list.Count | Should -Be 1
+        $list[0].Count | Should -Be 2
+        Get-LdoYamlValue -Content "kind: Service`n---`n- a`n---`nkind: Pod`n" -Field kind | Should -Be @('Service', 'Pod')
+    }
+
+    It 'gives with -Detailed the path that names each value, and its file' {
+        $last = Get-LdoYamlValue -Path $pipeline -Field 'jobs[-1].name' -Detailed
+        $last.Path | Should -BeExactly 'jobs[1].name'
+        $last.File | Should -BeExactly $pipeline
+        $last.Value | Should -BeExactly 'test'
+        (Get-LdoYamlValue -Content "a: 1`n" -Field a -Detailed).File | Should -BeExactly 'content'
+    }
+
+    It 'says what is there when nothing is' {
+        { Get-LdoYamlValue -Path $pipeline -Field 'defaults.stage' } | Should -Throw -ExpectedMessage 'nothing at defaults.stage: *'
+    }
+
+    It 'refuses a custom tag, naming the file, the line and column, and why' {
+        $ci = Join-Path $TestDrive 'gitlab-ci.yml'
+        Set-Content -LiteralPath $ci -Value "build:`n  script:`n    - !reference [.a, b]`n" -NoNewline
+        { Get-LdoYamlValue -Path $ci -Field build } |
+            Should -Throw -ExpectedMessage "${ci}: the tag !reference at line 3, column 7: YAML 1.2's core schema has no such type (a custom tag, such as CloudFormation's !Ref or GitLab's !reference, *"
+    }
+
+    It 'warns of a key given twice, with both places, and keeps the last' {
+        InModuleScope LibreDevOpsHelpers.Yaml {
+            Mock Write-LdoLog {}
+            Get-LdoYamlValue -Content "a: 1`nb: 2`na: 3`n" -Field a | Should -Be 3
+            Should -Invoke Write-LdoLog -ParameterFilter { $Level -eq 'WARN' -and $Message -ceq 'content:3:1: the key "a" again (first at line 1, column 1): YAML forbids it, and readers keep the last, as this does, or refuse the file' }
+        }
+    }
+
+    It 'refuses a path it cannot read, before reading anything' {
+        { Get-LdoYamlValue -Content "a: !Ref x`n" -Field 'a..b' } | Should -Throw -ExpectedMessage "cannot read the field path 'a..b' at character 2*"
+    }
+
+    It 'refuses a file missing, not UTF-8, or holding no document' {
+        { Get-LdoYamlValue -Path (Join-Path $TestDrive 'none.yaml') -Field a } | Should -Throw -ExpectedMessage 'no such file:*'
+        $latin = Join-Path $TestDrive 'latin.yaml'
+        [System.IO.File]::WriteAllBytes($latin, [byte[]]@(0x61, 0x3A, 0x20, 0xE9, 0x0A))
+        { Get-LdoYamlValue -Path $latin -Field a } | Should -Throw -ExpectedMessage "cannot read ${latin}:*"
+        { Get-LdoYamlValue -Content "# only this`n" -Field a } | Should -Throw -ExpectedMessage 'content: the input holds no document, only comments'
+    }
+}

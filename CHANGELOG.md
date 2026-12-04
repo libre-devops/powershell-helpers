@@ -12,6 +12,12 @@ All notable changes to LibreDevOpsHelpers are recorded here.
   as an RFC 7396 merge patch. The two agree through one set of test cases, `tests/shared`, that
   both suites run.
 - `ConvertTo-LdoYaml -Indent`, for the spaces per level.
+- `Get-LdoYamlValue`, the twin of the ldo CLI's `ldo yaml get`: values out of YAML by the paths
+  `Get-LdoJsonValue` reads, with nothing installed. YAML is read as YAML 1.2 reads it, as yq and
+  Terraform read it, so `yes`, `on`, `12:30` and `2026-09-24` stay strings and `010` is ten;
+  anchors, aliases and `<<` merges are filled in; and a custom tag (`!Ref`, `!reference`), a tab
+  in the indentation, a YAML bomb and nesting past 100 are refused, naming the line and column. A
+  key given twice is a warning. Its reader and the ldo CLI's agree through `tests/shared`.
 
 ### Fixed
 - `ConvertTo-LdoYaml` wrote a multi-line string as `|` whatever its ending, so a string with no

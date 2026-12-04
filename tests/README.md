@@ -29,7 +29,7 @@ Invoke-Pester ./tests/Logger.Tests.ps1
 
 `tests/shared` holds cases the ldo CLI's tests run too, so the two agree exactly rather than
 roughly: reading and repairing JSON (`json.json`), field paths (`paths.json`), merging
-(`merge.json`) and writing YAML (`yaml.json`). They are copied from ldo-cli's
+(`merge.json`), writing YAML (`yaml-write.json`) and reading it (`yaml-read.json`). They are copied from ldo-cli's
 `tests/fakes/shared`, which is where they change; copy them here again after a change, and never
 edit them only here.
 
