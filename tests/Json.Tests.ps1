@@ -306,7 +306,7 @@ Describe 'Shared cases: JSON Schema' {
             param($Document, $Name)
             try { $null = [LdoJsonSchema]::new($Document, $Name) } catch { return [LdoJsonText]::Cause($_.Exception) }
         } @($schemas[$Case.schema], $Case.schema)
-        $refused | Should -BeOfType 'LdoJsonSchemaError'
+        $refused.GetType().Name | Should -BeExactly 'LdoJsonSchemaError'  # the class is the module's: not a type name here
         "$($refused.Message) | $($refused.Hint)" | Should -BeExactly "$($Case.refused) | $($Case.hint)"
     }
 }
