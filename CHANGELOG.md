@@ -2,7 +2,7 @@
 
 All notable changes to LibreDevOpsHelpers are recorded here.
 
-## Unreleased
+## 3.2.0
 
 ### Added
 - `Invoke-LdoJsonPatch`, the twin of the ldo CLI's `core.json_patch`: a JSON Patch (RFC 6902)
