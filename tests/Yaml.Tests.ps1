@@ -8,6 +8,7 @@ BeforeDiscovery {
     }
     $script:writeCases = @(Get-SharedCase yaml-write)
     $script:readCases = @(Get-SharedCase yaml-read)
+    $script:checkCases = @(Get-SharedCase yaml-check)
     $script:yamlReady = [bool](Get-Command yq -ErrorAction SilentlyContinue) -or
     [bool](Get-Module -ListAvailable powershell-yaml)
 }
@@ -56,10 +57,22 @@ BeforeAll {
             }
         } $Text
     }
+
+    # What checking the text finds, each note as line:column:severity:rule: message.
+    function Get-CheckNote([string]$Text) {
+        $yaml = (Get-Module LibreDevOpsHelpers).NestedModules | Where-Object Name -EQ 'LibreDevOpsHelpers.Yaml'
+        & $yaml { param($Text) foreach ($note in [LdoYamlCheck]::Check($Text)) { "$($note.Line):$($note.Column):$($note.Severity):$($note.Rule): $($note.Message)" } } $Text
+    }
+
+    # A static method of the module's LdoYamlCheck, on some text.
+    function Invoke-YamlCheck([string]$Method, [string]$Text) {
+        $yaml = (Get-Module LibreDevOpsHelpers).NestedModules | Where-Object Name -EQ 'LibreDevOpsHelpers.Yaml'
+        & $yaml { param($Method, $Text) , [LdoYamlCheck]::$Method($Text) } $Method $Text
+    }
 }
 
 Describe 'Yaml module surface' {
-    It 'exports the expected commands' -ForEach @('ConvertTo-LdoYaml', 'ConvertFrom-LdoYaml', 'Get-LdoYamlValue') {
+    It 'exports the expected commands' -ForEach @('ConvertTo-LdoYaml', 'ConvertFrom-LdoYaml', 'Get-LdoYamlValue', 'Test-LdoYaml') {
         Get-Command $_ -ErrorAction SilentlyContinue | Should -Not -BeNullOrEmpty
     }
 }
@@ -284,5 +297,109 @@ Describe 'Get-LdoYamlValue' {
         [System.IO.File]::WriteAllBytes($latin, [byte[]]@(0x61, 0x3A, 0x20, 0xE9, 0x0A))
         { Get-LdoYamlValue -Path $latin -Field a } | Should -Throw -ExpectedMessage "cannot read ${latin}:*"
         { Get-LdoYamlValue -Content "# only this`n" -Field a } | Should -Throw -ExpectedMessage 'content: the input holds no document, only comments'
+    }
+}
+
+Describe 'Shared cases: checking YAML' {
+    It '<Name>' -ForEach $checkCases {
+        $found = @(Get-CheckNote $Case.text) -join "`n"
+        $wanted = @(foreach ($note in $Case.notes) { "$($note[0]):$($note[1]):$($note[2]):$($note[3]): $($note[4])" }) -join "`n"
+        [string]::Equals($found, $wanted) | Should -BeTrue -Because "it found:`n$found`nand the case wants:`n$wanted"
+    }
+}
+
+Describe 'Checking YAML' {
+    # What Terraform 1.16.1's yamldecode gave for each, written plain; empty where it kept the
+    # text as it was. The ldo CLI's tests hold the same.
+    It 'rewrites a date as Terraform rewrites it: <Text>' -ForEach @(
+        @{ Text = '2026-09-24'; Wanted = '2026-09-24T00:00:00Z' }
+        @{ Text = '2026-9-4'; Wanted = '2026-09-04T00:00:00Z' }
+        @{ Text = '2026-09-24T10:00:00.5+01:00'; Wanted = '2026-09-24T10:00:00+01:00' }
+        @{ Text = '2026-09-24 10:00:00'; Wanted = '2026-09-24T10:00:00Z' }
+        @{ Text = '2026-09-24  1:2:3'; Wanted = '2026-09-24T01:02:03Z' }
+        @{ Text = '2026-09-24t10:00:00+00:60'; Wanted = '2026-09-24T10:00:00+01:00' }
+        @{ Text = '2026-09-24T10:00:00,5Z'; Wanted = '2026-09-24T10:00:00Z' }
+        @{ Text = '2026-09-24T10:00:00-00:00'; Wanted = '2026-09-24T10:00:00Z' }
+        @{ Text = '2024-02-29'; Wanted = '2024-02-29T00:00:00Z' }
+        @{ Text = '0000-02-29'; Wanted = '0000-02-29T00:00:00Z' }
+        @{ Text = '2026-02-30'; Wanted = '' }
+        @{ Text = '1900-02-29'; Wanted = '' }
+        @{ Text = '2026-04-31'; Wanted = '' }
+        @{ Text = '2026-13-01'; Wanted = '' }
+        @{ Text = '2026-09-24T24:00:00Z'; Wanted = '' }
+        @{ Text = '2026-09-24T10:60:00Z'; Wanted = '' }
+        @{ Text = '2026-09-24T10:00:00+25:00'; Wanted = '' }
+        @{ Text = '2026-09-24T10:00:00+00:61'; Wanted = '' }
+        @{ Text = '2026-09-24T10:00:00+01'; Wanted = '' }
+        @{ Text = '2026-09-24T10:00:00'; Wanted = '' }
+        @{ Text = '2026-09-24 10:00:00 +01:00'; Wanted = '' }
+        @{ Text = '2026-09-24T10:00:00.Z'; Wanted = '' }
+        @{ Text = '26-09-24'; Wanted = '' }
+    ) {
+        Invoke-YamlCheck TerraformDate $Text | Should -BeExactly $Wanted
+    }
+
+    # As PyYAML reads each; the ldo CLI's tests compare thousands with PyYAML itself.
+    It 'reads a number as YAML 1.1 reads it: <Text>' -ForEach @(
+        @{ Text = '010'; Wanted = 'int 8' }
+        @{ Text = '0777'; Wanted = 'int 511' }
+        @{ Text = '08'; Wanted = '' }
+        @{ Text = '0o17'; Wanted = '' }
+        @{ Text = '1_000'; Wanted = 'int 1000' }
+        @{ Text = '12:30'; Wanted = 'int 750' }
+        @{ Text = '-1:30'; Wanted = 'int -90' }
+        @{ Text = '1:20:30.5'; Wanted = 'float 4830.5' }
+        @{ Text = '0b101'; Wanted = 'int 5' }
+        @{ Text = '-0x1F'; Wanted = 'int -31' }
+        @{ Text = '0b_'; Wanted = '' }
+        @{ Text = '1e3'; Wanted = '' }
+        @{ Text = '1.5e+3'; Wanted = 'float 1500' }
+        @{ Text = '.5'; Wanted = 'float 0.5' }
+        @{ Text = 'yes'; Wanted = '' }
+    ) {
+        $typed = Invoke-YamlCheck Yaml11Number $Text
+        $found = if ($null -eq $typed) { '' } else { "$($typed[0]) $($typed[1])" }
+        $found | Should -BeExactly $Wanted
+    }
+}
+
+Describe 'Test-LdoYaml' {
+    BeforeAll {
+        $rules = Join-Path $TestDrive 'rules'
+        New-Item -ItemType Directory -Path (Join-Path $rules 'nested') -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $rules 'legacy.yaml') -Value "status: on`nreview_by: 2027-01-31`n" -NoNewline
+        Set-Content -LiteralPath (Join-Path $rules 'nested' 'broken.yml') -Value "display_name: [unclosed`n" -NoNewline
+        Set-Content -LiteralPath (Join-Path $rules 'clean.yaml') -Value "status: enabled`n" -NoNewline
+        Set-Content -LiteralPath (Join-Path $rules 'notes.txt') -Value 'on: not yaml to check' -NoNewline
+    }
+
+    It 'lists each problem under a folder with its file and place' {
+        $found = @(Test-LdoYaml -Path $rules | ForEach-Object { "$(Split-Path -Leaf $_.File) $($_.Line):$($_.Column) $($_.Severity) $($_.Rule)" })
+        $found | Should -BeExactly @('legacy.yaml 1:9 warning boolean-word', 'legacy.yaml 2:12 warning date', 'broken.yml 1:15 error not-yaml')
+    }
+
+    It 'says what each reader makes of a value' {
+        $found = @(Test-LdoYaml -Content "review_by: 2027-01-31`n")
+        $found[0].File | Should -BeExactly 'content'
+        $found[0].Message | Should -BeExactly '2027-01-31 is text, as YAML 1.2 and yq read it, but Terraform''s yamldecode makes it "2027-01-31T00:00:00Z", and YAML 1.1 a date: quote it to keep it as written'
+    }
+
+    It 'takes files from the pipeline' {
+        $found = @(Get-ChildItem -LiteralPath $rules -Recurse -Filter '*.yml' | Test-LdoYaml)
+        $found.Rule | Should -BeExactly @('not-yaml')
+    }
+
+    It 'answers -Quiet with whether it passed, -Strict counting warnings' {
+        Test-LdoYaml -Content "status: 'on'`n" -Quiet | Should -BeTrue
+        Test-LdoYaml -Content "status: [on`n" -Quiet | Should -BeFalse
+        Test-LdoYaml -Content "status: on`n" -Quiet | Should -BeTrue
+        Test-LdoYaml -Content "status: on`n" -Quiet -Strict | Should -BeFalse
+        Test-LdoYaml -Content '' -Quiet | Should -BeFalse
+    }
+
+    It 'refuses a folder with no YAML in it' {
+        $empty = Join-Path $TestDrive 'empty'
+        New-Item -ItemType Directory -Path $empty -Force | Out-Null
+        { Test-LdoYaml -Path $empty } | Should -Throw -ExpectedMessage "no .yaml or .yml files under $empty"
     }
 }

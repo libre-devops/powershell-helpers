@@ -154,6 +154,7 @@
         'Test-LdoJson',
         'Test-LdoSplunkConnection',
         'Test-LdoTerraformPlanChangesResource',
+        'Test-LdoYaml',
         'ConvertFrom-LdoJson',
         'ConvertFrom-LdoLogicAppExport',
         'ConvertFrom-LdoYaml',

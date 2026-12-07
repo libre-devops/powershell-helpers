@@ -13,11 +13,17 @@ All notable changes to LibreDevOpsHelpers are recorded here.
   both suites run.
 - `ConvertTo-LdoYaml -Indent`, for the spaces per level.
 - `Get-LdoYamlValue`, the twin of the ldo CLI's `ldo yaml get`: values out of YAML by the paths
-  `Get-LdoJsonValue` reads, with nothing installed. YAML is read as YAML 1.2 reads it, as yq and
-  Terraform read it, so `yes`, `on`, `12:30` and `2026-09-24` stay strings and `010` is ten;
+  `Get-LdoJsonValue` reads, with nothing installed. YAML is read as YAML 1.2 reads it, as yq
+  reads it, so `yes`, `on`, `12:30` and `2026-09-24` stay strings and `010` is ten;
   anchors, aliases and `<<` merges are filled in; and a custom tag (`!Ref`, `!reference`), a tab
   in the indentation, a YAML bomb and nesting past 100 are refused, naming the line and column. A
   key given twice is a warning. Its reader and the ldo CLI's agree through `tests/shared`.
+- `Test-LdoYaml`, the twin of the ldo CLI's `ldo yaml check`: what stops YAML files being read,
+  and where readers disagree on what they hold, each with its line and column. It names what
+  Terraform's `yamldecode` does, since it reads YAML neither as 1.2 nor as 1.1 does: `yes`, `no`,
+  `on`, `off`, `y` and `n` are booleans to it (keys too, so the keys `on` and `yes` are one key),
+  a date is rewritten as `2026-09-24T00:00:00Z`, and `.nan` is refused. It flags numbers YAML 1.1
+  reads differently (`010` is 8 there) too.
 
 ### Fixed
 - `ConvertTo-LdoYaml` wrote a multi-line string as `|` whatever its ending, so a string with no

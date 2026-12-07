@@ -62,8 +62,8 @@ class LdoYamlWriter {
     # JSON-shaped data as YAML: the twin of the ldo CLI's core.yaml_text (libre-devops/ldo-cli),
     # by the shared cases in tests/shared/yaml.json. A string is left plain only when no YAML
     # reader could take it for anything else: yes, no, null, 1.0, 12:30, 2026-09-24 and a: b are
-    # all quoted, as JSON strings, which YAML 1.1 readers (PyYAML, Ansible) and YAML 1.2 readers
-    # (yq, Terraform) both read back as written. A multi-line string is a literal block whose
+    # all quoted, as JSON strings, which YAML 1.1 readers (PyYAML, Ansible), YAML 1.2 readers (yq)
+    # and Terraform's yamldecode all read back as written. A multi-line string is a literal block whose
     # chomping keeps its ending exactly: |- for none, | for one line break, |+ for more.
 
     # Plain only when it starts with a letter or underscore and holds nothing YAML reads
@@ -307,8 +307,8 @@ function ConvertTo-LdoYaml {
         ConvertFrom-LdoJson's objects), and {} / [] for empty collections. A string is left
         plain only when no YAML reader could take it for anything else: yes, no, null, 010,
         1.0, 12:30, 2026-09-24 and @odata.context are quoted, so YAML 1.1 readers (PyYAML,
-        yamllint, Ansible) and YAML 1.2 readers (yq, Terraform) read back exactly what was
-        written. A multi-line string (KQL) is a literal block that keeps its ending exactly:
+        yamllint, Ansible), YAML 1.2 readers (yq) and Terraform's yamldecode read back exactly
+        what was written. A multi-line string (KQL) is a literal block that keeps its ending exactly:
         |- with no final line break, | with one, |+ with more.
 
         The twin of the ldo CLI's ldo json show --yaml: both write the same YAML, by the
@@ -350,16 +350,18 @@ function ConvertTo-LdoYaml {
 #
 # The twin of the ldo CLI's core.yaml_reader (libre-devops/ldo-cli), by the shared cases in
 # tests/shared/yaml-read.json: YAML read with nothing installed, as YAML 1.2 reads it. Values are
-# typed by YAML 1.2's core schema, as yq and Terraform type them: true, false, null and ~ in
-# lower, title or upper case, whole numbers (12, 0o14, 0xC) as [long] or BigInteger, and floats
-# (1.5, 1e3, .inf, .nan) as [double]. Everything else is a string, so yes, on, 12:30 and
-# 2026-09-24 stay strings, where YAML 1.1 (PyYAML, Ansible) makes a boolean, a number and a date
-# of them, and 010 is ten. Maps are ordered, case-sensitive dictionaries whose keys are their text
-# as written; lists are arrays. Anchors, aliases and << merges are filled in.
+# typed by YAML 1.2's core schema, as yq types them: true, false, null and ~ in lower, title or
+# upper case, whole numbers (12, 0o14, 0xC) as [long] or BigInteger, and floats (1.5, 1e3, .inf,
+# .nan) as [double]. Everything else is a string, so yes, on, 12:30 and 2026-09-24 stay strings,
+# where YAML 1.1 (PyYAML, Ansible) makes a boolean, a number and a date of them, and 010 is ten.
+# Terraform's yamldecode agrees with neither: it reads yes and on as YAML 1.1 does, and rewrites
+# dates (Checking YAML, below). Maps are ordered, case-sensitive dictionaries whose keys are their
+# text as written; lists are arrays. Anchors, aliases and << merges are filled in.
 #
 # Refused, with the line and column: a tag other than the core schema's (!Ref, !reference,
 # !!timestamp), a key that is not text, a tab in indentation, control characters, aliases that
-# stand for more than a million values (a YAML bomb), and nesting past 100.
+# stand for more than a million values (a YAML bomb), nesting past 100, and a whole number of
+# more than 4300 digits in decimal, however it is written.
 #
 # Text is compared ordinally throughout (String.Equals, char -ceq, ordinal collections): -ceq on
 # strings compares by culture, where a zero-width character is nothing, and switch and -in do too.
@@ -387,17 +389,20 @@ class LdoYamlError : System.FormatException {
     # about it, if anything. Rule is not-yaml for text that is not YAML, or names what was
     # refused: tab-indent, unclosed-quote, control-character, directive, tag, tag-value,
     # complex-key, unknown-alias, recursive-alias, alias-limit, too-deep, merge or number; and
-    # empty for text holding no document.
+    # empty for text holding no document. Detail is the message without its line and column:
+    # what was found, and why.
     [int]$Line
     [int]$Column
     [string]$Rule
     [string]$Hint
+    [string]$Detail
 
     LdoYamlError([string]$message, [int]$line, [int]$column, [string]$rule, [string]$hint) : base($message) {
         $this.Line = $line
         $this.Column = $column
         $this.Rule = $rule
         $this.Hint = $hint
+        $this.Detail = $message
     }
 }
 
@@ -405,6 +410,30 @@ class LdoYamlParsed {
     # A stream's documents, and the notes on them.
     [object[]]$Documents
     [LdoYamlNote[]]$Notes
+}
+
+class LdoYamlPlain {
+    # A plain (unquoted) key or value with no tag, as written, and where it starts: what readers
+    # other than this one may type differently.
+    [string]$Text
+    [int]$Line
+    [int]$Column
+    [bool]$Key
+
+    LdoYamlPlain([string]$text, [int]$line, [int]$column, [bool]$key) {
+        $this.Text = $text
+        $this.Line = $line
+        $this.Column = $column
+        $this.Key = $key
+    }
+}
+
+class LdoYamlScan {
+    # What reading a stream found, up to its first error: the warnings, every plain key and
+    # value with no tag, in order, and the error, if there was one.
+    [LdoYamlNote[]]$Notes = @()
+    [LdoYamlPlain[]]$Plains = @()
+    [LdoYamlError]$Error
 }
 
 class LdoYamlScalar {
@@ -445,6 +474,7 @@ class LdoYamlFlow {
     [bool]$JsonLike
     [string]$Why
     [bool]$Explicit
+    [int]$At  # where a scalar starts
 
     LdoYamlFlow([object]$value, [string]$why) {
         $this.Value = $value
@@ -519,6 +549,9 @@ class LdoYamlReader {
     static [int]$DepthLimit = 100
     # The most digits a decimal number may have: Python's limit, which the ldo CLI meets.
     static [int]$MaxDigits = 4300
+    # A whole number of more digits than that in decimal, however it is written: the ldo CLI
+    # could not write it out, so neither reads one.
+    static [System.Numerics.BigInteger]$TooBig = [System.Numerics.BigInteger]::Pow(10, [LdoYamlReader]::MaxDigits)
 
     static [System.Collections.Generic.HashSet[string]]$Tags = [System.Collections.Generic.HashSet[string]]::new(
         [string[]]@('!', '!!str', '!!int', '!!float', '!!bool', '!!null', '!!map', '!!seq'), [System.StringComparer]::Ordinal)
@@ -594,6 +627,8 @@ class LdoYamlReader {
     [int]$Expanded
     [int]$Depth
     [LdoYamlError]$Failure
+    # Each plain key and value with no tag, by where it starts, when checking (Scan): text|key.
+    [System.Collections.Generic.Dictionary[int, object[]]]$Plains
 
     # Text written first|second, split at its last |, as the tables above hold two things each.
     static [string[]] Pair([string]$text) {
@@ -611,21 +646,73 @@ class LdoYamlReader {
     # a %YAML directive for a version other than 1.2. A byte order mark is dropped, and a line
     # may end CR LF or CR. Throws LdoYamlError saying where the text cannot be read.
     static [LdoYamlParsed] Parse([string]$source) {
-        $given = $source
-        if ($given.Length -gt 0 -and $given[0] -ceq [char]0xFEFF) { $given = $given.Substring(1) }
-        $given = $given.Replace("`r`n", "`n").Replace("`r", "`n")
-        if ($given.Trim([char[]]@(' ', "`t", "`n")).Length -eq 0) {
-            throw [LdoYamlError]::new('the input is empty', 0, 0, 'empty', '')
-        }
+        $given = [LdoYamlReader]::Normalised($source)
+        if ($given.Trim([char[]]@(' ', "`t", "`n")).Length -eq 0) { throw [LdoYamlReader]::Empty() }
         $reader = [LdoYamlReader]::new($given)
         $documents = $reader.Read()
-        if ($documents.Count -eq 0) {
-            throw [LdoYamlError]::new('the input holds no document, only comments', 0, 0, 'empty', '')
-        }
+        if ($documents.Count -eq 0) { throw [LdoYamlReader]::NoDocument() }
         $parsed = [LdoYamlParsed]::new()
         $parsed.Documents = $documents
         $parsed.Notes = $reader.Notes.ToArray()
         return $parsed
+    }
+
+    # The text read as Parse reads it, for checking it: what stops it being read is not thrown
+    # but given as Error, with all found before it, and every plain key and value is kept.
+    static [LdoYamlScan] Scan([string]$source) {
+        $scan = [LdoYamlScan]::new()
+        $given = [LdoYamlReader]::Normalised($source)
+        if ($given.Trim([char[]]@(' ', "`t", "`n")).Length -eq 0) {
+            $scan.Error = [LdoYamlReader]::Empty()
+            return $scan
+        }
+        $reader = $null
+        try {
+            $reader = [LdoYamlReader]::new($given)
+        }
+        catch {
+            # A control character, found before reading.
+            $cause = [LdoYamlReader]::Cause($_.Exception)
+            if ($cause -isnot [LdoYamlError]) { throw }
+            $scan.Error = $cause
+            return $scan
+        }
+        $reader.Plains = [System.Collections.Generic.Dictionary[int, object[]]]::new()
+        try {
+            if ($reader.Read().Count -eq 0) { $scan.Error = [LdoYamlReader]::NoDocument() }
+        }
+        catch {
+            $cause = [LdoYamlReader]::Cause($_.Exception)
+            if ($cause -isnot [LdoYamlError]) { throw }
+            $scan.Error = $cause
+        }
+        $scan.Notes = $reader.Notes.ToArray()
+        $places = [int[]]::new($reader.Plains.Count)
+        $reader.Plains.Keys.CopyTo($places, 0)
+        [Array]::Sort($places)
+        $found = [System.Collections.Generic.List[LdoYamlPlain]]::new()
+        foreach ($at in $places) {
+            $plain = $reader.Plains[$at]
+            $place = $reader.Place($at)
+            $found.Add([LdoYamlPlain]::new([string]$plain[0], $place[0], $place[1], [bool]$plain[1]))
+        }
+        $scan.Plains = $found.ToArray()
+        return $scan
+    }
+
+    # The text with no byte order mark, and every line ending a line feed.
+    static [string] Normalised([string]$source) {
+        $given = $source
+        if ($given.Length -gt 0 -and $given[0] -ceq [char]0xFEFF) { $given = $given.Substring(1) }
+        return $given.Replace("`r`n", "`n").Replace("`r", "`n")
+    }
+
+    static [LdoYamlError] Empty() {
+        return [LdoYamlError]::new('the input is empty', 0, 0, 'empty', '')
+    }
+
+    static [LdoYamlError] NoDocument() {
+        return [LdoYamlError]::new('the input holds no document, only comments', 0, 0, 'empty', '')
     }
 
     # The LdoYamlError behind an exception, which PowerShell may have wrapped on the way out.
@@ -658,8 +745,8 @@ class LdoYamlReader {
 
     # Typing ----------------------------------------------------------------------------------
 
-    # The kind (null, bool, int, float, str, or too-long for a decimal of more than MaxDigits
-    # digits) and value the core schema gives text written plain.
+    # The kind (null, bool, int, float, str, or too-long for a whole number of more than
+    # MaxDigits digits in decimal) and value the core schema gives text written plain.
     static [object[]] Core([string]$text) {
         if ([LdoYamlReader]::Nulls.Contains($text)) { return @('null', $null) }
         if ([LdoYamlReader]::Trues.Contains($text)) { return @('bool', $true) }
@@ -672,10 +759,12 @@ class LdoYamlReader {
         if ([LdoYamlReader]::OctalPattern.IsMatch($text)) {
             $value = [System.Numerics.BigInteger]::Zero
             foreach ($digit in $text.Substring(2).ToCharArray()) { $value = $value * 8 + ([int]$digit - 48) }
+            if ($value -ge [LdoYamlReader]::TooBig) { return @('too-long', $null) }
             return @('int', [LdoYamlReader]::Whole($value))
         }
         if ([LdoYamlReader]::HexPattern.IsMatch($text)) {
             $value = [System.Numerics.BigInteger]::Parse('0' + $text.Substring(2), [System.Globalization.NumberStyles]::AllowHexSpecifier, $invariant)
+            if ($value -ge [LdoYamlReader]::TooBig) { return @('too-long', $null) }
             return @('int', [LdoYamlReader]::Whole($value))
         }
         if ([LdoYamlReader]::FloatPattern.IsMatch($text)) {
@@ -984,6 +1073,7 @@ class LdoYamlReader {
             $end = $this.EndOf([LdoYamlReader]::PlainBlock, $this.Pos)
             $key = $this.Text.Substring($this.Pos, $end - $this.Pos).TrimEnd([char[]]@(' ', "`t"))
             $plain = $true
+            if ($null -ne $this.Plains) { $this.Seen($key, $this.Pos, $true) }
             $this.Pos = $end
         }
         $this.SkipSpaces()
@@ -1030,6 +1120,7 @@ class LdoYamlReader {
         else {
             $key = $this.Plain($indent, $false)
             $plain = $true
+            if ($null -ne $this.Plains) { $this.Seen($key, $start, $true) }
         }
         $this.LineDone('an explicit key', $start)
         return @($key, $plain)
@@ -1254,7 +1345,10 @@ class LdoYamlReader {
         if ([string]::Equals($kind, 'too-long')) {
             throw $this.Fail('number', "a number of more than $([LdoYamlReader]::MaxDigits) digits", $scalar.At, '', '')
         }
-        if ($tag.Length -eq 0) { return $typed[1] }
+        if ($tag.Length -eq 0) {
+            if ($null -ne $this.Plains) { $this.Seen($scalar.Text, $scalar.At, $false) }
+            return $typed[1]
+        }
         # An empty value has no place of its own, so an error about one points at its tag.
         $given = 'nothing'
         $at = $props.At
@@ -1664,6 +1758,8 @@ class LdoYamlReader {
 
     [string] FlowKey([LdoYamlFlow]$node, [int]$at) {
         if (-not $node.HasKey) { throw $this.Fail('complex-key', $node.Why, $at, [LdoYamlReader]::KeyWhy, '') }
+        # In place of the value it was read as.
+        if ($node.Plain -and $null -ne $this.Plains) { $this.Seen($node.Key, $node.At, $true) }
         return $node.Key
     }
 
@@ -1719,6 +1815,7 @@ class LdoYamlReader {
         $node.Key = $scalar.Text
         $node.Plain = $scalar.Plain
         $node.JsonLike = $quoted
+        $node.At = $scalar.At
         return $node
     }
 
@@ -1887,6 +1984,12 @@ class LdoYamlReader {
         return $name
     }
 
+    # Keep a plain key or value, when checking. A flow key is read as a value first, and keeping
+    # it again as a key at the same place replaces that.
+    [void] Seen([string]$text, [int]$at, [bool]$key) {
+        if ($text.Length -gt 0) { $this.Plains[$at] = [object[]]@($text, $key) }
+    }
+
     [void] Note([int]$at, [string]$severity, [string]$rule, [string]$message) {
         $place = $this.Place($at)
         $this.Notes.Add([LdoYamlNote]::new($place[0], $place[1], $severity, $rule, $message))
@@ -1901,8 +2004,314 @@ class LdoYamlReader {
     [LdoYamlError] Fail([string]$rule, [string]$what, [int]$at, [string]$why, [string]$hint) {
         $place = $this.Place($at)
         $message = "$what at line $($place[0]), column $($place[1])"
-        if ($why.Length -gt 0) { $message += ": $why" }
-        return [LdoYamlError]::new($message, $place[0], $place[1], $rule, $hint)
+        $detail = $what
+        if ($why.Length -gt 0) {
+            $message += ": $why"
+            $detail += ": $why"
+        }
+        $refusal = [LdoYamlError]::new($message, $place[0], $place[1], $rule, $hint)
+        $refusal.Detail = $detail
+        return $refusal
+    }
+}
+
+# Checking YAML ------------------------------------------------------------------------------
+#
+# The twin of the ldo CLI's core.yaml_check (libre-devops/ldo-cli), by the shared cases in
+# tests/shared/yaml-check.json: YAML checked for what stops it being read, and for what its
+# readers read differently. This module reads YAML as YAML 1.2 does, as yq does. Terraform's
+# yamldecode (go-cty-yaml), which matters most for infrastructure as code, agrees with neither
+# 1.2 nor 1.1: it reads y, yes, on, n, no and off as booleans, keys included (so the keys on
+# and yes are both "true", and one replaces the other); it rewrites a date as RFC 3339 text
+# (2026-09-24 is "2026-09-24T00:00:00Z"), and a time loses its fraction of a second; it refuses
+# .nan, and reads .inf but cannot write it to a plan or state; and it reads numbers as 1.2
+# does. YAML 1.1 (PyYAML, so Ansible and yamllint) types more: 010 is 8, 12:30 is 750, 1_000 is
+# 1000 (as yq has it too), and 0o17 and 1e3 are text.
+#
+# Rules, each a warning: boolean-word, date (values and keys), number-form and non-finite
+# (values), and the reader's own duplicate-key and yaml-version. What the reader refuses is an
+# error, by the reader's rule (not-yaml, tag ...), and text with no document is empty. The
+# reader stops at its first error, so a text has one at most.
+
+class LdoYamlCheck {
+    # The words Terraform and YAML 1.1 read as booleans (PyYAML leaves y and n as text).
+    static [System.Collections.Generic.Dictionary[string, bool]]$BooleanWords = [LdoYamlCheck]::Words(
+        'y Y yes Yes YES on On ON', 'n N no No NO off Off OFF')
+    # A date or time, as YAML 1.1 (PyYAML) types one.
+    static [regex]$Yaml11Timestamp = [regex]::new('\A(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}(?:[Tt]|[ \t]+)[0-9]{1,2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]*)?(?:[ \t]*(?:Z|[-+][0-9]{1,2}(?::[0-9]{2})?))?)\z')
+    # Terraform's dates: go-cty-yaml tries Go's time.Parse with these layouts, in order: a date
+    # and time with a zone (T or t between), a date and time with a space and no zone, and a
+    # date. A month, day, hour, minute or second is one digit or two; a run of spaces is one
+    # space; a fraction of a second follows a point or a comma; a zone is Z or +hh:mm.
+    static [string]$TerraformDay = '(?<year>[0-9]{4})-(?<month>[0-9]{1,2})-(?<day>[0-9]{1,2})'
+    static [string]$TerraformTime = '(?<hour>[0-9]{1,2}):(?<minute>[0-9]{1,2}):(?<second>[0-9]{1,2})(?:[.,][0-9]+)?'
+    static [regex[]]$TerraformLayouts = @(
+        [regex]::new('\A' + [LdoYamlCheck]::TerraformDay + '[Tt]' + [LdoYamlCheck]::TerraformTime + '(?<zone>Z|[-+][0-9]{2}:[0-9]{2})\z'),
+        [regex]::new('\A' + [LdoYamlCheck]::TerraformDay + ' +' + [LdoYamlCheck]::TerraformTime + '\z'),
+        [regex]::new('\A' + [LdoYamlCheck]::TerraformDay + '\z'))
+    # Numbers as YAML 1.1 (PyYAML) types them; infinity and NaN are non-finite's.
+    static [regex]$Yaml11Int = [regex]::new('\A(?:[-+]?0b[0-1_]+|[-+]?0[0-7_]+|[-+]?(?:0|[1-9][0-9_]*)|[-+]?0x[0-9a-fA-F_]+|[-+]?[1-9][0-9_]*(?::[0-5]?[0-9])+)\z')
+    static [regex]$Yaml11Float = [regex]::new('\A(?:[-+]?[0-9][0-9_]*\.[0-9_]*(?:[eE][-+][0-9]+)?|\.[0-9][0-9_]*(?:[eE][-+][0-9]+)?|[-+]?[0-9][0-9_]*(?::[0-5]?[0-9])+\.[0-9_]*)\z')
+    # Numbers yq reads as YAML 1.1 does, where 1.2 has text: in binary, and in hexadecimal with
+    # a sign (and any with underscores, but in base 60).
+    static [regex]$YqAsYaml11 = [regex]::new('\A(?:[-+]?0b[01_]+|[-+]0x[0-9a-fA-F_]+)\z')
+    static [regex]$NonFinite = [regex]::new('\A(?:[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))\z')
+
+    static [System.Collections.Generic.Dictionary[string, bool]] Words([string]$trues, [string]$falses) {
+        $words = [System.Collections.Generic.Dictionary[string, bool]]::new([System.StringComparer]::Ordinal)
+        foreach ($word in $trues.Split(' ')) { $words[$word] = $true }
+        foreach ($word in $falses.Split(' ')) { $words[$word] = $false }
+        return $words
+    }
+
+    # What is wrong with the text as YAML, in order: what stops it being read (an error, the
+    # first only), and warnings where readers read it differently.
+    static [LdoYamlNote[]] Check([string]$text) {
+        $scan = [LdoYamlReader]::Scan($text)
+        $notes = [System.Collections.Generic.List[LdoYamlNote]]::new()
+        foreach ($note in $scan.Notes) { $notes.Add($note) }
+        foreach ($plain in $scan.Plains) {
+            $note = [LdoYamlCheck]::PlainNote($plain)
+            if ($null -ne $note) { $notes.Add($note) }
+        }
+        if ($null -ne $scan.Error) { $notes.Add([LdoYamlCheck]::ErrorNote($scan.Error)) }
+        # By place, and where two share one, in the order found (the reader's notes first), as
+        # Python's sort keeps them: Array.Sort is not stable, so the order found is in each key.
+        $keys = [System.ValueTuple[int, int, int][]]::new($notes.Count)
+        for ($i = 0; $i -lt $notes.Count; $i++) {
+            $keys[$i] = [System.ValueTuple[int, int, int]]::new($notes[$i].Line, $notes[$i].Column, $i)
+        }
+        $sorted = $notes.ToArray()
+        [Array]::Sort($keys, $sorted)
+        return $sorted
+    }
+
+    # What Terraform's yamldecode makes of text written plain when it takes it for a date: RFC
+    # 3339 text, with no fraction of a second. Empty when it does not.
+    static [string] TerraformDate([string]$text) {
+        foreach ($layout in [LdoYamlCheck]::TerraformLayouts) {
+            $found = $layout.Match($text)
+            if ($found.Success) { return [LdoYamlCheck]::Rfc3339($found) }
+        }
+        return ''
+    }
+
+    # What YAML 1.1 (PyYAML) makes of text written plain when it takes it for a number, but for
+    # infinity and NaN: its kind (int or float) and value, as the reader's Core gives them, or
+    # $null when it does not.
+    static [object[]] Yaml11Number([string]$text) {
+        $digits = $text.Replace('_', '')
+        if ([LdoYamlCheck]::Yaml11Int.IsMatch($text)) { return [LdoYamlCheck]::Yaml11Whole($digits) }
+        if ([LdoYamlCheck]::Yaml11Float.IsMatch($text)) { return [LdoYamlCheck]::Yaml11Real($digits) }
+        return $null
+    }
+
+    # Notes -----------------------------------------------------------------------------------
+
+    static [LdoYamlNote] ErrorNote([LdoYamlError]$failure) {
+        if ([string]::Equals($failure.Rule, 'empty')) { return [LdoYamlNote]::new(1, 1, 'error', 'empty', $failure.Message) }
+        $message = $failure.Detail
+        if ($failure.Hint) { $message += " ($($failure.Hint))" }
+        return [LdoYamlNote]::new($failure.Line, $failure.Column, 'error', $failure.Rule, $message)
+    }
+
+    static [LdoYamlNote] PlainNote([LdoYamlPlain]$plain) {
+        $rule = 'boolean-word'
+        $message = [LdoYamlCheck]::BooleanWord($plain)
+        if ($message.Length -eq 0) {
+            $rule = 'date'
+            $message = [LdoYamlCheck]::Date($plain)
+        }
+        if ($message.Length -eq 0 -and -not $plain.Key) {
+            $rule = 'non-finite'
+            $message = [LdoYamlCheck]::NonFiniteNote($plain.Text)
+            if ($message.Length -eq 0) {
+                $rule = 'number-form'
+                $message = [LdoYamlCheck]::NumberForm($plain.Text)
+            }
+        }
+        if ($message.Length -eq 0) { return $null }
+        return [LdoYamlNote]::new($plain.Line, $plain.Column, 'warning', $rule, $message)
+    }
+
+    static [string] BooleanWord([LdoYamlPlain]$plain) {
+        $truth = $false
+        if (-not [LdoYamlCheck]::BooleanWords.TryGetValue($plain.Text, [ref]$truth)) { return '' }
+        $word = if ($truth) { 'true' } else { 'false' }
+        if ($plain.Key) {
+            return "the key $($plain.Text) is text, as YAML 1.2 and yq read it, but `"$word`" to Terraform's yamldecode and YAML 1.1, so the same key as any other meaning $word in its map: quote it"
+        }
+        return "$($plain.Text) is text, as YAML 1.2 and yq read it, but $word to Terraform's yamldecode and YAML 1.1: quote it to keep it text, or write $word"
+    }
+
+    static [string] Date([LdoYamlPlain]$plain) {
+        $rewritten = [LdoYamlCheck]::TerraformDate($plain.Text)
+        # Written as Terraform writes it, so it reads the same.
+        if ([string]::Equals($rewritten, $plain.Text)) { $rewritten = '' }
+        $yaml11 = [LdoYamlCheck]::Yaml11Timestamp.IsMatch($plain.Text)
+        if ($rewritten.Length -eq 0 -and -not $yaml11) { return '' }
+        $others = [System.Collections.Generic.List[string]]::new()
+        if ($rewritten.Length -gt 0) { $others.Add("Terraform's yamldecode makes it `"$rewritten`"") }
+        if ($yaml11) {
+            $kind = if ($plain.Text.Contains([char]':')) { 'a date and time' } else { 'a date' }
+            if ($others.Count -gt 0) { $others.Add("YAML 1.1 $kind") } else { $others.Add("$kind to YAML 1.1") }
+        }
+        $readers = if ($rewritten.Length -gt 0) { 'YAML 1.2 and yq' } else { 'YAML 1.2, yq and Terraform' }
+        $written = if ($plain.Key) { "the key $($plain.Text)" } else { $plain.Text }
+        return "$written is text, as $readers read it, but $([string]::Join(', and ', $others)): quote it to keep it as written"
+    }
+
+    static [string] NonFiniteNote([string]$text) {
+        if (-not [LdoYamlCheck]::NonFinite.IsMatch($text)) { return '' }
+        $what = "infinity, which Terraform's yamldecode reads but cannot write to a plan or state"
+        if ($text.ToLowerInvariant().Contains('nan')) { $what = "NaN (not a number), which Terraform's yamldecode refuses" }
+        return "$text is $what, and JSON cannot hold: quote it to keep it text"
+    }
+
+    static [string] NumberForm([string]$text) {
+        $theirs = [LdoYamlCheck]::Yaml11Number($text)
+        $ours = [LdoYamlReader]::Core($text)
+        $kind = [string]$ours[0]
+        $number = [string]::Equals($kind, 'int') -or [string]::Equals($kind, 'float')
+        if ($null -eq $theirs -and -not $number) { return '' }
+        if ($null -ne $theirs -and [string]::Equals([string]$theirs[0], $kind) -and [LdoYamlCheck]::Same($theirs, $ours)) { return '' }
+        $yq = ''
+        if ($null -ne $theirs -and [LdoYamlCheck]::ReadByYqAsYaml11($text)) { $yq = ' and yq' }
+        $readers = "to YAML 1.1 (PyYAML, Ansible)$yq"
+        $shown = [LdoYamlCheck]::Shown($theirs)
+        if ([string]::Equals($kind, 'str')) {
+            return "$text is text, as YAML 1.2 and Terraform read it, but $shown ${readers}: quote it to keep it text, or write $shown for the number"
+        }
+        $value = [LdoYamlCheck]::Shown($ours)
+        return "$text is $value, as YAML 1.2 and Terraform read it, but $shown ${readers}: write $value, or quote it to keep it text"
+    }
+
+    # Two numbers of one kind, each as Core gives it: equal.
+    static [bool] Same([object[]]$theirs, [object[]]$ours) {
+        if ([string]::Equals([string]$ours[0], 'float')) { return [double]$theirs[1] -eq [double]$ours[1] }
+        return ([System.Numerics.BigInteger]$theirs[1]).Equals([System.Numerics.BigInteger]$ours[1])
+    }
+
+    static [bool] ReadByYqAsYaml11([string]$text) {
+        if ($text.Contains([char]'_') -and -not $text.Contains([char]':')) { return $true }
+        return [LdoYamlCheck]::YqAsYaml11.IsMatch($text)
+    }
+
+    # A number as YAML every reader takes for that number, or text for $null.
+    static [string] Shown([object[]]$typed) {
+        if ($null -eq $typed) { return 'text' }
+        if ($typed[1] -is [double]) { return [LdoYamlWriter]::Float([double]$typed[1]) }
+        return ([System.IFormattable]$typed[1]).ToString($null, [System.Globalization.CultureInfo]::InvariantCulture)
+    }
+
+    # Readers ---------------------------------------------------------------------------------
+
+    # A date and time as Go's time.RFC3339 writes it, or empty when Go's time.Parse refuses
+    # it: a month, day, hour, minute or second out of range.
+    static [string] Rfc3339([System.Text.RegularExpressions.Match]$found) {
+        $year = [LdoYamlCheck]::Part($found, 'year')
+        $month = [LdoYamlCheck]::Part($found, 'month')
+        $day = [LdoYamlCheck]::Part($found, 'day')
+        $hour = [LdoYamlCheck]::Part($found, 'hour')
+        $minute = [LdoYamlCheck]::Part($found, 'minute')
+        $second = [LdoYamlCheck]::Part($found, 'second')
+        if ($month -lt 1 -or $month -gt 12 -or $day -lt 1 -or $day -gt [LdoYamlCheck]::DaysIn($month, $year)) { return '' }
+        if ($hour -gt 23 -or $minute -gt 59 -or $second -gt 59) { return '' }
+        $zone = [LdoYamlCheck]::Zone($found.Groups['zone'].Value)
+        if ($zone.Length -eq 0) { return '' }
+        return [string]::Format([System.Globalization.CultureInfo]::InvariantCulture,
+            '{0:0000}-{1:00}-{2:00}T{3:00}:{4:00}:{5:00}{6}', $year, $month, $day, $hour, $minute, $second, $zone)
+    }
+
+    # A part of a date or time, 0 when the layout has none.
+    static [int] Part([System.Text.RegularExpressions.Match]$found, [string]$name) {
+        $group = $found.Groups[$name]
+        if (-not $group.Success) { return 0 }
+        return [int]::Parse($group.Value, [System.Globalization.CultureInfo]::InvariantCulture)
+    }
+
+    # Days in a month, in the proleptic Gregorian calendar Go uses: the year 0 is a leap year,
+    # where [DateTime]::IsLeapYear refuses it.
+    static [int] DaysIn([int]$month, [int]$year) {
+        if ($month -eq 2) {
+            if (($year % 4 -eq 0) -and (($year % 100 -ne 0) -or ($year % 400 -eq 0))) { return 29 }
+            return 28
+        }
+        if ($month -eq 4 -or $month -eq 6 -or $month -eq 9 -or $month -eq 11) { return 30 }
+        return 31
+    }
+
+    # A zone as Go writes it in RFC 3339: Z for none and for an offset of nothing, else the
+    # offset in hours and minutes (+00:60 is +01:00). Empty for an offset Go refuses (more
+    # than 24 hours, or 60 minutes).
+    static [string] Zone([string]$written) {
+        if ($written.Length -eq 0 -or [string]::Equals($written, 'Z')) { return 'Z' }
+        $invariant = [System.Globalization.CultureInfo]::InvariantCulture
+        $hours = [int]::Parse($written.Substring(1, 2), $invariant)
+        $minutes = [int]::Parse($written.Substring(4, 2), $invariant)
+        if ($hours -gt 24 -or $minutes -gt 60) { return '' }
+        $total = $hours * 60 + $minutes
+        if ($total -eq 0) { return 'Z' }
+        return [string]::Format($invariant, '{0}{1:00}:{2:00}', $written[0], [Math]::Floor($total / 60), $total % 60)
+    }
+
+    static [object[]] Yaml11Whole([string]$text) {
+        $negative = $text.StartsWith([char]'-')
+        $digits = $text.TrimStart([char[]]@('+', '-'))
+        $value = $null
+        if ($digits.StartsWith('0b', [System.StringComparison]::Ordinal)) {
+            $value = [LdoYamlCheck]::InBase($digits.Substring(2), 2)
+        }
+        elseif ($digits.StartsWith('0x', [System.StringComparison]::Ordinal)) {
+            $value = [LdoYamlCheck]::InBase($digits.Substring(2), 16)
+        }
+        elseif ($digits.Contains([char]':')) {
+            $value = [System.Numerics.BigInteger]::Zero
+            foreach ($part in $digits.Split([char]':')) {
+                # Python's int() refuses a decimal of more digits than this, as the reader does.
+                if ($part.Length -gt [LdoYamlReader]::MaxDigits) { return $null }
+                $value = $value * 60 + [System.Numerics.BigInteger]::Parse($part, [System.Globalization.CultureInfo]::InvariantCulture)
+            }
+        }
+        elseif ($digits.Length -gt 1 -and $digits[0] -ceq [char]'0') {
+            $value = [LdoYamlCheck]::InBase($digits, 8)
+        }
+        elseif ($digits.Length -le [LdoYamlReader]::MaxDigits) {
+            $value = [System.Numerics.BigInteger]::Parse($digits, [System.Globalization.CultureInfo]::InvariantCulture)
+        }
+        # 0b_ and 0x_ hold no digits, and PyYAML cannot make a number of them either; and a
+        # number past what the reader reads could not be written in a message.
+        if ($null -eq $value -or [System.Numerics.BigInteger]::Abs($value) -ge [LdoYamlReader]::TooBig) { return $null }
+        if ($negative) { $value = [System.Numerics.BigInteger]::Negate($value) }
+        return @('int', [LdoYamlReader]::Whole($value))
+    }
+
+    static [object[]] Yaml11Real([string]$text) {
+        $negative = $text.StartsWith([char]'-')
+        $digits = $text.TrimStart([char[]]@('+', '-'))
+        $invariant = [System.Globalization.CultureInfo]::InvariantCulture
+        $value = 0.0
+        if ($digits.Contains([char]':')) {
+            # 12:30.5 as YAML 1.1 reads it: each part sixty times the next.
+            foreach ($part in $digits.Split([char]':')) {
+                $value = $value * 60 + [double]::Parse($part, [System.Globalization.NumberStyles]::Float, $invariant)
+            }
+        }
+        else {
+            $value = [double]::Parse($digits, [System.Globalization.NumberStyles]::Float, $invariant)
+        }
+        if ($negative) { $value = -1.0 * $value }  # so -0.0 keeps its sign, as Python's does
+        return @('float', $value)
+    }
+
+    # Digits in base 2, 8 or 16 as a whole number; $null for no digits.
+    static [object] InBase([string]$digits, [int]$base) {
+        if ($digits.Length -eq 0) { return $null }
+        $value = [System.Numerics.BigInteger]::Zero
+        foreach ($digit in $digits.ToCharArray()) {
+            $value = $value * $base + [Convert]::ToInt32([string]$digit, 16)
+        }
+        return $value
     }
 }
 
@@ -1973,8 +2382,9 @@ function Get-LdoYamlValue {
         ConvertFrom-LdoJson's would.
 
         The YAML is read by this module, with no yq or powershell-yaml, as YAML 1.2 reads it:
-        yes, on, 12:30 and 2026-09-24 stay strings and 010 is ten, as yq and Terraform read
-        them, where YAML 1.1 (PyYAML, Ansible) makes booleans, numbers and dates of them.
+        yes, on, 12:30 and 2026-09-24 stay strings and 010 is ten, as yq reads them, where
+        YAML 1.1 (PyYAML, Ansible) makes booleans, numbers and dates of them. Terraform's
+        yamldecode reads yes and on as booleans and rewrites dates: Test-LdoYaml finds them.
         Anchors, aliases and << merges are filled in. A custom tag (!Ref, !reference), a tab
         in the indentation, a key that is not text, a YAML bomb and nesting past 100 are
         refused, naming the line and column. A key given twice is a warning, and the last is
@@ -2026,5 +2436,105 @@ function Get-LdoYamlValue {
         else {
             $PSCmdlet.WriteObject($_, $false)
         }
+    }
+}
+
+function Get-LdoYamlFileList {
+    # Internal: each path, with a folder standing for every .yaml and .yml file under it, sorted.
+    [OutputType([string[]])]
+    param([Parameter(Mandatory)][string[]]$Path)
+
+    $files = foreach ($item in $Path) {
+        if (Test-Path -LiteralPath $item -PathType Container) {
+            $inside = @(Get-ChildItem -LiteralPath $item -Recurse -File |
+                    Where-Object { [string]::Equals($_.Extension, '.yaml') -or [string]::Equals($_.Extension, '.yml') } |
+                    Sort-Object FullName | ForEach-Object FullName)
+            if ($inside.Count -eq 0) { throw "no .yaml or .yml files under $item" }
+            $inside
+        }
+        else {
+            $item
+        }
+    }
+    return , [string[]]@($files)
+}
+
+function Test-LdoYaml {
+    <#
+    .SYNOPSIS
+        Checks YAML for what stops it being read, and for what its readers read differently.
+
+    .DESCRIPTION
+        Lists each problem with its file, line and column, with nothing installed. Errors: what
+        is not YAML, or is refused (a custom tag such as !Ref, a tab in the indentation, a key
+        that is not text), and a file with no document. A file has one at most: reading stops
+        there.
+
+        Warnings, each naming what the readers make of it. Terraform's yamldecode reads yes,
+        no, on, off, y and n as booleans (keys too, so on and yes are one key), rewrites the
+        date 2026-09-24 as 2026-09-24T00:00:00Z, and refuses .nan; .inf it reads, but a plan
+        cannot hold it. YAML 1.1 (PyYAML, Ansible) reads 010 as 8 and 12:30 as 750, and yq
+        reads 1_000 as 1000. A key given twice is kept once. Quoting a value keeps it text
+        everywhere.
+
+        The twin of the ldo CLI's ldo yaml check: both meet the same shared cases.
+
+    .PARAMETER Path
+        YAML files, or folders (every .yaml and .yml file under each).
+
+    .PARAMETER Content
+        YAML text to check.
+
+    .PARAMETER Quiet
+        Return $true when there is no error (and, with -Strict, no warning), instead of the
+        problems.
+
+    .PARAMETER Strict
+        With -Quiet, count warnings as failures too.
+
+    .EXAMPLE
+        Test-LdoYaml -Path ./custom-detections | Format-Table
+
+    .EXAMPLE
+        if (-not (Test-LdoYaml -Path ./rules -Quiet -Strict)) { throw 'a rule would not deploy as written' }
+
+    .OUTPUTS
+        System.Management.Automation.PSCustomObject, or System.Boolean with -Quiet
+    #>
+    [CmdletBinding(DefaultParameterSetName = 'Path')]
+    [OutputType([pscustomobject], [bool])]
+    param(
+        [Parameter(Mandatory, ParameterSetName = 'Path', Position = 0, ValueFromPipelineByPropertyName)]
+        [Alias('FullName')][ValidateNotNullOrEmpty()][string[]]$Path,
+        [Parameter(Mandatory, ParameterSetName = 'Content')][AllowEmptyString()][string]$Content,
+        [switch]$Quiet,
+        [switch]$Strict
+    )
+
+    begin { $found = [System.Collections.Generic.List[object]]::new() }
+    process {
+        $sources = if ($PSCmdlet.ParameterSetName -eq 'Content') {
+            [pscustomobject]@{ Label = 'content'; Text = $Content }
+        }
+        else {
+            foreach ($file in (Get-LdoYamlFileList -Path $Path)) { [pscustomobject]@{ Label = $file; Text = (Read-LdoYamlFile -Path $file) } }
+        }
+        foreach ($source in $sources) {
+            foreach ($note in [LdoYamlCheck]::Check($source.Text)) {
+                $found.Add([pscustomobject]@{
+                        File = $source.Label
+                        Line = $note.Line
+                        Column = $note.Column
+                        Severity = $note.Severity
+                        Rule = $note.Rule
+                        Message = $note.Message
+                    })
+            }
+        }
+    }
+    end {
+        if (-not $Quiet) { return $found.ToArray() }
+        $failing = @($found | Where-Object { $_.Severity -ceq 'error' -or ($Strict -and $_.Severity -ceq 'warning') })
+        return $failing.Count -eq 0
     }
 }

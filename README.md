@@ -118,15 +118,23 @@ Merge-LdoJson -Path ./base.json, ./prod.json -Changes | Format-Table Path, Chang
   read as something else (`yes`, `12:30`, `2026-09-24`, `0x1F`), and keeping a multi-line string's
   ending exactly (`|-`, `|` or `|+`). It writes what `ldo json show --yaml` writes.
 - `Get-LdoYamlValue` gets values out of YAML by the same paths as `Get-LdoJsonValue`, with
-  nothing installed. It reads YAML as YAML 1.2 does, as yq and Terraform do (`yes`, `12:30` and
+  nothing installed. It reads YAML as YAML 1.2 does, as yq does (`yes`, `12:30` and
   `2026-09-24` stay strings, `010` is ten), fills in anchors and `<<` merges, and refuses a custom
   tag such as `!reference`, naming the line and column. It reads what `ldo yaml get` reads.
+- `Test-LdoYaml` lists every problem in a file, or every `.yaml` and `.yml` under a folder, with
+  its line and column: what stops it being read, and what Terraform's `yamldecode` or YAML 1.1
+  reads differently (`on` and `yes` are booleans to Terraform, keys too, and `2026-09-24` becomes
+  `2026-09-24T00:00:00Z`). `-Quiet -Strict` answers whether it passed. It finds what
+  `ldo yaml check` finds.
 - `ConvertFrom-LdoYaml` reads YAML through yq, or the powershell-yaml module
 
 ```powershell
 # Every image a deployment runs, and each job's script after its anchors are filled in.
 Get-LdoYamlValue -Path ./deploy.yaml -Field 'spec.template.spec.containers[].image'
 Get-LdoYamlValue -Path ./.gitlab-ci.yml -Field 'build.script' -Detailed
+
+# Stop a build when a detection rule would not deploy as written.
+if (-not (Test-LdoYaml -Path ./custom-detections -Quiet -Strict)) { throw 'check the rules' }
 ```
 
 ### Graph
