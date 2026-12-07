@@ -96,11 +96,15 @@ two agree exactly: both test suites run the same cases (`tests/shared`).
 - `Repair-LdoJson` fixes what is nearly JSON (comments, trailing commas, single quotes, unquoted
   keys, Python's `True` and `None`, `NaN`) and returns the text, otherwise as written
 - `Test-LdoJson` lists every problem in a file, or every `.json` under a folder, with its line and
-  column; `-Quiet` answers whether it passed
+  column; `-Quiet` answers whether it passed, and `-SchemaPath` checks each document against a
+  JSON Schema too
 - `Get-LdoJsonValue` reads a field path such as `alert.mitre[].tactic` or `items[-1].name`
 - `Merge-LdoJson` lays documents over each other: a deep merge by default, or an RFC 7396 merge
   patch with `-Patch`; `-Lists` chooses how lists combine, and `-Strict` refuses a key nothing
   before had (a typo in an overlay)
+- `Read-LdoJsonSchema` reads a JSON Schema (draft 7, and what later drafts share with it) with
+  nothing installed, refusing one that uses what it cannot check, such as a `$ref` to a URL,
+  rather than half checking it. Its `Check` method says what a document breaks of it
 
 `-Repair` (logging each fix with its line and column) and `-Expand` (JSON held in a string, such
 as a Logic App definition) work on all of them.
@@ -126,6 +130,10 @@ Merge-LdoJson -Path ./base.json, ./prod.json -Changes | Format-Table Path, Chang
   reads differently (`on` and `yes` are booleans to Terraform, keys too, and `2026-09-24` becomes
   `2026-09-24T00:00:00Z`). `-Quiet -Strict` answers whether it passed. It finds what
   `ldo yaml check` finds.
+- `-SchemaPath` on `Test-LdoYaml` and `Test-LdoJson` checks each document against a JSON Schema,
+  placing each problem at the key or value at fault: a misspelt key names the key meant
+  (`statuss: not a key here: did you mean status?`), and a key marked `deprecated` is a warning.
+  It finds what `ldo yaml check --schema` finds.
 - `ConvertFrom-LdoYaml` reads YAML through yq, or the powershell-yaml module
 
 ```powershell
@@ -133,8 +141,10 @@ Merge-LdoJson -Path ./base.json, ./prod.json -Changes | Format-Table Path, Chang
 Get-LdoYamlValue -Path ./deploy.yaml -Field 'spec.template.spec.containers[].image'
 Get-LdoYamlValue -Path ./.gitlab-ci.yml -Field 'build.script' -Detailed
 
-# Stop a build when a detection rule would not deploy as written.
-if (-not (Test-LdoYaml -Path ./custom-detections -Quiet -Strict)) { throw 'check the rules' }
+# Stop a build when a detection rule would not deploy as written, or breaks its schema.
+if (-not (Test-LdoYaml -Path ./custom-detections -SchemaPath ./custom-detection.schema.json -Quiet -Strict)) {
+    throw 'check the rules'
+}
 ```
 
 ### Graph

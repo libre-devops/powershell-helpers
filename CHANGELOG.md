@@ -24,8 +24,20 @@ All notable changes to LibreDevOpsHelpers are recorded here.
   `on`, `off`, `y` and `n` are booleans to it (keys too, so the keys `on` and `yes` are one key),
   a date is rewritten as `2026-09-24T00:00:00Z`, and `.nan` is refused. It flags numbers YAML 1.1
   reads differently (`010` is 8 there) too.
+- `Read-LdoJsonSchema`, and `-SchemaPath` on `Test-LdoYaml` and `Test-LdoJson`, the twins of
+  `--schema` on the ldo CLI's `ldo yaml check` and `ldo json check`: each document is checked
+  against a JSON Schema too, with nothing to install, each problem placed at its line and column.
+  A key the schema does not have names the key meant (`statuss: not a key here: did you mean
+  status?`), a value not allowed names the nearest choice, and `anyOf` and `oneOf` say what is
+  wrong with the form that fits best, or which keys are needed. A key marked `deprecated` is a
+  warning. A schema using what it cannot check, such as a `$ref` to a URL, is refused, naming it.
+  A `pattern` is read as JSON Schema reads it (ECMA 262), not as .NET does. Both agree through
+  `tests/shared`.
 
 ### Fixed
+- `ConvertTo-LdoYaml` wrote a map holding a key named `Keys` wrongly: PowerShell reads `.Keys` on
+  such a map as that key's value. Maps' keys are read with `get_Keys()` now, throughout the Json
+  and Yaml modules.
 - `ConvertTo-LdoYaml` wrote a multi-line string as `|` whatever its ending, so a string with no
   final line break read back with one. It now writes `|-`, `|` or `|+` as the string ends, and
   quotes a string it cannot write as a block (one starting with a space, or with a line ending in

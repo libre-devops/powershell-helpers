@@ -12,6 +12,8 @@ BeforeDiscovery {
     $script:expandCases = @(Get-SharedCase json | Where-Object { [string]::Equals($_.Case.kind, 'expand') })
     $script:pathCases = @(Get-SharedCase paths)
     $script:mergeCases = @(Get-SharedCase merge)
+    $script:schemaCases = @(Get-SharedCase json-schema | Where-Object { $_.Case.Contains('json') })
+    $script:refusalCases = @(Get-SharedCase json-schema | Where-Object { $_.Case.Contains('refused') })
 }
 
 BeforeAll {
@@ -23,7 +25,7 @@ BeforeAll {
         if ($Value -is [bool]) { return "b:$Value" }
         if ($Value -is [string]) { return 's:' + ($Value | ConvertTo-Json -Compress) }
         if ($Value -is [System.Collections.IDictionary]) {
-            $parts = foreach ($key in $Value.Keys) { ($key | ConvertTo-Json -Compress) + '=' + (ConvertTo-Shape $Value[$key]) }
+            $parts = foreach ($key in $Value.get_Keys()) { ($key | ConvertTo-Json -Compress) + '=' + (ConvertTo-Shape $Value[$key]) }
             return '{' + ($parts -join ',') + '}'
         }
         if ($Value -is [System.Collections.IList]) {
@@ -80,10 +82,25 @@ BeforeAll {
         $json = (Get-Module LibreDevOpsHelpers).NestedModules | Where-Object Name -EQ 'LibreDevOpsHelpers.Json'
         return & $json $Script @Arguments
     }
+
+    # The messages a schema gives a value, both as JSON text.
+    function Get-SchemaMessage([string]$Schema, [string]$Value) {
+        Invoke-InJsonModule {
+            param($Schema, $Value)
+            $checker = [LdoJsonSchema]::new([LdoJsonText]::Parse($Schema, $false).Documents[0], 'test.schema.json')
+            foreach ($problem in $checker.Check([LdoJsonText]::Parse($Value, $false).Documents[0])) { $problem.Message }
+        } @($Schema, $Value)
+    }
+
+    # The message of the error a script throws.
+    function Get-ThrownMessage([scriptblock]$Script) {
+        try { & $Script } catch { return $_.Exception.Message }
+        return 'nothing thrown'
+    }
 }
 
 Describe 'Json module surface' {
-    It 'exports <_>' -ForEach @('ConvertFrom-LdoJson', 'Repair-LdoJson', 'Test-LdoJson', 'Get-LdoJsonValue', 'Merge-LdoJson') {
+    It 'exports <_>' -ForEach @('ConvertFrom-LdoJson', 'Repair-LdoJson', 'Test-LdoJson', 'Get-LdoJsonValue', 'Merge-LdoJson', 'Read-LdoJsonSchema') {
         Get-Command $_ -Module LibreDevOpsHelpers -ErrorAction SilentlyContinue | Should -Not -BeNullOrEmpty
     }
 }
@@ -266,6 +283,214 @@ Describe 'Test-LdoJson' {
         $empty = Join-Path $TestDrive 'empty'
         New-Item -ItemType Directory -Path $empty -Force | Out-Null
         { Test-LdoJson -Path $empty } | Should -Throw -ExpectedMessage "no .json files under $empty"
+    }
+}
+
+Describe 'Shared cases: JSON Schema' {
+    BeforeAll {
+        $schemas = (ConvertFrom-LdoJson -Path (Join-Path $PSScriptRoot 'shared' 'json-schema.json')).schemas
+    }
+
+    It '<Name>' -ForEach $schemaCases {
+        $found = @(Invoke-InJsonModule {
+                param($Document, $Name, $Text)
+                $schema = [LdoJsonSchema]::new($Document, $Name)
+                foreach ($note in [LdoJsonText]::Check($Text, $schema)) { "$($note.Line):$($note.Column):$($note.Severity):$($note.Rule): $($note.Message)" }
+            } @($schemas[$Case.schema], $Case.schema, $Case.json)) -join "`n"
+        $wanted = @(foreach ($note in $Case.notes) { "$($note[0]):$($note[1]):$($note[2]):$($note[3]): $($note[4])" }) -join "`n"
+        [string]::Equals($found, $wanted) | Should -BeTrue -Because "it found:`n$found`nand the case wants:`n$wanted"
+    }
+
+    It 'refuses: <Name>' -ForEach $refusalCases {
+        $refused = Invoke-InJsonModule {
+            param($Document, $Name)
+            try { $null = [LdoJsonSchema]::new($Document, $Name) } catch { return [LdoJsonText]::Cause($_.Exception) }
+        } @($schemas[$Case.schema], $Case.schema)
+        $refused | Should -BeOfType 'LdoJsonSchemaError'
+        "$($refused.Message) | $($refused.Hint)" | Should -BeExactly "$($Case.refused) | $($Case.hint)"
+    }
+}
+
+Describe 'Read-LdoJsonSchema' {
+    It 'reads a schema from a file, whose Check says what a document breaks of it' {
+        $file = Join-Path $TestDrive 'rule.schema.json'
+        Set-Content -LiteralPath $file -Value '{"properties": {"tags": {"items": {"type": "string"}}}}' -NoNewline
+        $schema = Read-LdoJsonSchema -Path $file
+        $problems = @($schema.Check((ConvertFrom-LdoJson -Content '{"tags": ["a", 5]}')))
+        $problems.Count | Should -Be 1
+        "$($problems[0].Path -join '/') $($problems[0].Key) $($problems[0].Severity) $($problems[0].Rule)" | Should -BeExactly 'tags/1 False error schema-type'
+        $problems[0].Message | Should -BeExactly 'tags[1]: should be text, but is the number 5'
+    }
+
+    It 'refuses a schema that is not one JSON document: <Name>' -ForEach @(
+        @{ Name = 'empty'; Text = ''; Message = 'cannot read the schema s.json: the input is empty' }
+        @{ Name = 'not-json'; Text = '{'; Message = 'cannot read the schema s.json: not JSON: Expecting property name enclosed in double quotes at line 1, column 2' }
+        @{ Name = 'two-documents'; Text = "{`"a`": 1}`n{`"b`": 2}`n"; Message = 'cannot read the schema s.json: it holds more than one document' }
+    ) {
+        Get-ThrownMessage { Read-LdoJsonSchema -Content $Text -Name s.json } | Should -BeExactly $Message
+    }
+
+    It 'says in its message what to do about a schema it cannot use' {
+        $message = Get-ThrownMessage { Read-LdoJsonSchema -Content '{"properties": {"a": {"$ref": "other.json"}}}' -Name s.json }
+        $message | Should -BeExactly 'cannot use the schema s.json: the reference other.json, to another file or a URL, which is not read here (#/properties/a/$ref) (copy what it names into this schema''s $defs, and refer to it there)'
+    }
+}
+
+Describe 'Checking against a JSON Schema' {
+    It 'reads a reference as a JSON pointer with its escapes' {
+        $schema = '{"$defs": {"a/b": {"type": "string"}, "c~d": {"type": "integer"}, "e f": {"const": 1}},
+            "allOf": [{"minimum": 3}],
+            "properties": {"slash": {"$ref": "#/$defs/a~1b"}, "tilde": {"$ref": "#/$defs/c~0d"},
+                "space": {"$ref": "#/$defs/e%20f"}, "item": {"$ref": "#/allOf/0"}, "root": {"$ref": "#"}}}'
+        Get-SchemaMessage $schema '{"slash": 1, "tilde": "x", "space": 2, "item": 1, "root": 2}' | Should -BeExactly @(
+            'slash: should be text, but is the number 1'
+            'tilde: should be a whole number, but is the text x'
+            'space: should be 1, but is the number 2'
+            'item: 1 is less than 3'
+            'root: 2 is less than 3'
+        )
+    }
+
+    It 'refuses a reference that names nothing in the schema: <_>' -ForEach @(
+        '{"allOf": [true], "properties": {"a": {"$ref": "#/allOf/1"}}}'
+        '{"properties": {"a": {"$ref": "#/properties/a/type/x"}}}'
+    ) {
+        Get-ThrownMessage { Read-LdoJsonSchema -Content $_ } | Should -BeLike '*names nothing in the schema*'
+    }
+
+    It 'lets a schema''s own $id end in a hash' {
+        $schema = '{"$id": "https://example.org/s.json#", "$defs": {"n": {"type": "integer"}},
+            "properties": {"a": {"$ref": "https://example.org/s.json#/$defs/n"}}}'
+        Get-SchemaMessage $schema '{"a": "x"}' | Should -BeExactly 'a: should be a whole number, but is the text x'
+    }
+
+    It 'passes over unknown keywords and annotations' {
+        Get-SchemaMessage '{"title": "T", "format": "email", "x-custom": {"type": 5}, "default": 1}' '"not an email"' | Should -BeNullOrEmpty
+    }
+
+    It 'tells a value of one choice the choice' {
+        Get-SchemaMessage '{"enum": ["on"]}' '"off"' | Should -BeExactly 'the document: should be "on", but is the text "off"'
+    }
+
+    It 'names the key meant, the first of the nearest within a third of its letters: <Word>' -ForEach @(
+        @{ Word = 'Severity'; Names = @('severity', 'status'); Meant = 'severity' }
+        @{ Word = 'sevrity'; Names = @('severity'); Meant = 'severity' }
+        @{ Word = 'sev'; Names = @('severity'); Meant = $null }
+        @{ Word = 'Ab'; Names = @('ac', 'ab'); Meant = 'ab' }
+        @{ Word = 'a'; Names = @('b', 'c'); Meant = 'b' }
+        @{ Word = 'zz'; Names = @('severity'); Meant = $null }
+    ) {
+        $properties = @(foreach ($name in $Names) { "`"$name`": true" }) -join ', '
+        $message = Get-SchemaMessage "{`"properties`": {$properties}, `"additionalProperties`": false}" "{`"$Word`": 1}"
+        if ($Meant) { $message | Should -BeLike "*did you mean $Meant`?" } else { $message | Should -Not -BeLike '*did you mean*' }
+    }
+
+    It 'counts a whole number as whole, and multiples by whole numbers' {
+        Get-SchemaMessage '{"type": "integer", "multipleOf": 5}' '10.0' | Should -BeNullOrEmpty
+        Get-SchemaMessage '{"multipleOf": 2}' '3.5' | Should -BeExactly 'the document: 3.5 is not a multiple of 2'
+        $infinite = Invoke-InJsonModule {
+            [LdoJsonSchema]::new([ordered]@{ type = 'integer' }, 's').Check([double]::PositiveInfinity).Message
+        } @()
+        $infinite | Should -BeExactly 'the document: should be a whole number, but is the number .inf'
+    }
+
+    It 'tells true from 1, and finds maps alike in any order' {
+        Get-SchemaMessage '{"const": 1}' 'true' | Should -BeExactly 'the document: should be 1, but is true'
+        Get-SchemaMessage '{"const": 1}' '1.0' | Should -BeNullOrEmpty
+        Get-SchemaMessage '{"const": {"a": 1, "b": [1, 2]}}' '{"b": [1, 2.0], "a": 1}' | Should -BeNullOrEmpty
+        Get-SchemaMessage '{"const": [1, 2]}' '[1]' | Should -Not -BeNullOrEmpty
+        Get-SchemaMessage '{"uniqueItems": true}' '[1, true, "1", {"a": 1}, {"a": true}]' | Should -BeNullOrEmpty
+    }
+
+    It 'gives the problems of the form that fits best, with fewest problems' {
+        Get-SchemaMessage '{"anyOf": [{"minimum": 3}, {"type": "string"}, false]}' '1' | Should -BeExactly 'the document: 1 is less than 3'
+        Get-SchemaMessage '{"oneOf": [{"type": "integer", "minimum": 3}, {"type": "integer", "maximum": 0}]}' '1' | Should -BeExactly 'the document: 1 is less than 3'
+    }
+
+    It 'tells a value no form takes by its type every type' {
+        Get-SchemaMessage '{"anyOf": [false, {"type": ["string", "null"]}, {"type": "string"}]}' '5' | Should -BeExactly 'the document: should be text or null, but is the number 5'
+    }
+
+    It 'says needs one of only when the forms only name required keys' {
+        Get-SchemaMessage '{"anyOf": [{"required": ["a", "b"]}, {"required": ["c"], "title": "C"}]}' '{}' | Should -BeExactly 'the document: needs one of a and b or c'
+        Get-SchemaMessage '{"anyOf": [{"required": ["a"]}, {"required": ["c"], "minProperties": 2}]}' '{}' | Should -BeExactly 'the document: has no a, which it needs'
+        Get-SchemaMessage '{"anyOf": [{"required": ["a"]}, true, {"required": []}]}' '{}' | Should -BeNullOrEmpty
+    }
+
+    It 'says nothing for an if with no branch for its answer' {
+        Get-SchemaMessage '{"if": {"type": "string"}, "then": {"minLength": 2}}' '5' | Should -BeNullOrEmpty
+        Get-SchemaMessage '{"if": {"type": "string"}, "then": {"minLength": 2}}' '"a"' | Should -BeExactly 'the document: a has 1 character, fewer than the 2 it needs'
+        Get-SchemaMessage '{"if": {"type": "string"}, "else": {"minimum": 2}}' '"a"' | Should -BeNullOrEmpty
+    }
+
+    It 'warns of a deprecated key with no description alone' {
+        $problems = @(Invoke-InJsonModule {
+                [LdoJsonSchema]::new([ordered]@{ properties = [ordered]@{ old = [ordered]@{ deprecated = $true } } }, 's').Check([ordered]@{ old = 1 })
+            } @())
+        "$($problems.Severity) $($problems.Key) $($problems.Message)" | Should -BeExactly 'warning True old: is deprecated'
+    }
+
+    It 'reads a description as one line with no final full stop' {
+        Get-SchemaMessage '{"type": "string", "description": "  Two\n   lines.  "}' '1' | Should -BeExactly 'the document: should be text, but is the number 1 (Two lines)'
+        Get-SchemaMessage '{"type": "string", "description": " . "}' '1' | Should -BeExactly 'the document: should be text, but is the number 1'
+    }
+
+    It 'reads a pattern as ECMA 262 reads it: <Pattern>' -ForEach @(
+        @{ Pattern = '^a\\$$'; Text = '"a$"'; Matches = $true }
+        @{ Pattern = '^[$]$'; Text = '"$"'; Matches = $true }
+        @{ Pattern = '^a$'; Text = '"a\n"'; Matches = $false }
+        @{ Pattern = '(?<=a)b'; Text = '"ab"'; Matches = $true }
+        @{ Pattern = '(?<!a)b'; Text = '"ab"'; Matches = $false }
+        @{ Pattern = '\\b\u00e9'; Text = '"\u00e9"'; Matches = $false }  # \b and \w are ASCII, as ECMA's are
+        @{ Pattern = '[^a]$'; Text = '"b"'; Matches = $true }
+    ) {
+        $passes = -not (Get-SchemaMessage "{`"pattern`": `"$Pattern`"}" $Text)
+        $passes | Should -Be $Matches
+    }
+}
+
+Describe 'Test-LdoJson -SchemaPath' {
+    BeforeAll {
+        $schemaFile = Join-Path $TestDrive 'rule.schema.json'
+        Set-Content -LiteralPath $schemaFile -NoNewline -Value @'
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["name"],
+  "properties": {
+    "name": {"type": "string"},
+    "status": {"enum": ["enabled", "disabled"]},
+    "old": {"deprecated": true, "description": "Use status instead."}
+  }
+}
+'@
+        $rules = Join-Path $TestDrive 'rules'
+        New-Item -ItemType Directory -Path $rules -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $rules 'rule.json') -Value "{`n  `"name`": 5,`n  `"statuss`": `"enabled`"`n}`n" -NoNewline
+    }
+
+    It 'places each problem at the key or value at fault' {
+        $found = @(Test-LdoJson -Path $rules -SchemaPath $schemaFile | ForEach-Object { "$(Split-Path -Leaf $_.File) $($_.Line):$($_.Column) $($_.Severity) $($_.Rule): $($_.Message)" })
+        $found | Should -BeExactly @(
+            'rule.json 2:11 error schema-type: name: should be text, but is the number 5'
+            'rule.json 3:3 error schema-unknown-key: statuss: not a key here: did you mean status?'
+        )
+    }
+
+    It 'warns of what the schema marks deprecated, which only -Strict fails' {
+        Test-LdoJson -Content '{"name": "a", "old": 1}' -SchemaPath $schemaFile -Quiet | Should -BeTrue
+        Test-LdoJson -Content '{"name": "a", "old": 1}' -SchemaPath $schemaFile -Quiet -Strict | Should -BeFalse
+        (Test-LdoJson -Content '{"name": "a", "old": 1}' -SchemaPath $schemaFile).Message | Should -BeExactly 'old: is deprecated (Use status instead)'
+    }
+
+    It 'checks against the schema only JSON it can read' {
+        @(Test-LdoJson -Content '{"name": 5,}' -SchemaPath $schemaFile).Rule | Should -BeExactly @('trailing-comma')
+    }
+
+    It 'refuses a schema it cannot use, before checking anything' {
+        $bad = Join-Path $TestDrive 'bad.schema.json'
+        Set-Content -LiteralPath $bad -Value '{"unevaluatedProperties": false}' -NoNewline
+        Get-ThrownMessage { Test-LdoJson -Path $rules -SchemaPath $bad } | Should -BeLike "cannot use the schema $bad*unevaluatedProperties*"
     }
 }
 

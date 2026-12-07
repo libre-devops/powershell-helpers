@@ -272,6 +272,7 @@
         'New-LdoVenv',
         'Publish-LdoMachineConfigPackage',
         'Push-LdoDockerImage',
+        'Read-LdoJsonSchema',
         'Register-LdoPesterAssertion',
         'Repair-LdoJson',
         'Remove-LdoDetectionRuleId',

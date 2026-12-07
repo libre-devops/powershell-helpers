@@ -9,6 +9,7 @@ BeforeDiscovery {
     $script:writeCases = @(Get-SharedCase yaml-write)
     $script:readCases = @(Get-SharedCase yaml-read)
     $script:checkCases = @(Get-SharedCase yaml-check)
+    $script:schemaCases = @(Get-SharedCase json-schema | Where-Object { $_.Case.Contains('yaml') })
     $script:yamlReady = [bool](Get-Command yq -ErrorAction SilentlyContinue) -or
     [bool](Get-Module -ListAvailable powershell-yaml)
 }
@@ -24,7 +25,7 @@ BeforeAll {
         if ($Value -is [bool]) { return "b:$Value" }
         if ($Value -is [string]) { return 's:' + ($Value | ConvertTo-Json -Compress) }
         if ($Value -is [System.Collections.IDictionary]) {
-            $parts = foreach ($key in $Value.Keys) { ($key | ConvertTo-Json -Compress) + '=' + (ConvertTo-TypedShape $Value[$key]) }
+            $parts = foreach ($key in $Value.get_Keys()) { ($key | ConvertTo-Json -Compress) + '=' + (ConvertTo-TypedShape $Value[$key]) }
             return '{' + ($parts -join ',') + '}'
         }
         if ($Value -is [System.Collections.IList]) {
@@ -58,10 +59,18 @@ BeforeAll {
         } $Text
     }
 
-    # What checking the text finds, each note as line:column:severity:rule: message.
-    function Get-CheckNote([string]$Text) {
+    # What checking the text finds, against a schema if one is given, each note as
+    # line:column:severity:rule: message.
+    function Get-CheckNote([string]$Text, $Schema = $null) {
         $yaml = (Get-Module LibreDevOpsHelpers).NestedModules | Where-Object Name -EQ 'LibreDevOpsHelpers.Yaml'
-        & $yaml { param($Text) foreach ($note in [LdoYamlCheck]::Check($Text)) { "$($note.Line):$($note.Column):$($note.Severity):$($note.Rule): $($note.Message)" } } $Text
+        & $yaml { param($Text, $Schema) foreach ($note in [LdoYamlCheck]::Check($Text, $Schema)) { "$($note.Line):$($note.Column):$($note.Severity):$($note.Rule): $($note.Message)" } } $Text $Schema
+    }
+
+    # Where each path (keys and item numbers, joined by /) in the first document of the text
+    # was written, as line:column, with -Key where its key was.
+    function Get-Place([string]$Text, [object[]]$Path, [switch]$Key, [int]$Document = 0) {
+        $yaml = (Get-Module LibreDevOpsHelpers).NestedModules | Where-Object Name -EQ 'LibreDevOpsHelpers.Yaml'
+        & $yaml { param($Text, $Path, $Key, $Document) [LdoYamlReader]::Scan($Text).Places.At($Document, $Path, $Key) -join ':' } $Text $Path ([bool]$Key) $Document
     }
 
     # A static method of the module's LdoYamlCheck, on some text.
@@ -230,6 +239,42 @@ Describe 'Reading YAML' {
     It 'gives the first error, not one met while leaving' {
         (Get-ReadOutcome "a:`n  - [!Ref x`n").Failure | Should -BeExactly 'tag 2:6'
     }
+
+    # .Keys on a map holding a key named Keys gives that key's value, so a merge read it.
+    It 'merges from a map holding keys named Keys and Count' {
+        ConvertTo-TypedShape (Get-ReadOutcome "base: &b {Keys: 1, Count: 2}`njob:`n  <<: *b`n  name: x`n").Documents |
+            Should -BeExactly '[{"base"={"Keys"=i:1,"Count"=i:2},"job"={"Keys"=i:1,"Count"=i:2,"name"=s:"x"}}]'
+    }
+
+    It 'places each key and value where it was written: <Path> <Key>' -ForEach @(
+        @{ Path = @(); Key = $false; Wanted = '1:1' }
+        @{ Path = @('base'); Key = $false; Wanted = '1:7' }
+        @{ Path = @('base'); Key = $true; Wanted = '1:1' }
+        @{ Path = @('base', 'retry'); Key = $false; Wanted = '1:18' }
+        @{ Path = @('job', 'retry'); Key = $true; Wanted = '1:11' }  # merged in: where its map wrote it
+        @{ Path = @('job', 'name'); Key = $false; Wanted = '4:9' }
+        @{ Path = @('steps', 0); Key = $false; Wanted = '6:5' }
+        @{ Path = @('steps', 0); Key = $true; Wanted = '6:5' }
+        @{ Path = @('steps', 1, 1, 'k'); Key = $false; Wanted = '7:13' }
+        @{ Path = @('steps', 1, 2, 'x'); Key = $true; Wanted = '7:17' }
+        @{ Path = @('steps', 1, 2, 'x'); Key = $false; Wanted = '7:20' }
+        @{ Path = @('steps', 2); Key = $false; Wanted = '8:3' }  # empty: its dash
+        @{ Path = @('empty'); Key = $false; Wanted = '9:1' }  # empty: its key
+        @{ Path = @('long'); Key = $true; Wanted = '10:1' }
+        @{ Path = @('long'); Key = $false; Wanted = '11:3' }
+        @{ Path = @('alias', 'image'); Key = $false; Wanted = '1:28' }  # where the anchor wrote it
+        @{ Path = @('missing'); Key = $false; Wanted = '1:1' }  # not there: where its map is
+        @{ Path = @('steps', 9); Key = $false; Wanted = '6:3' }
+    ) {
+        $text = "base: &b {retry: 3, image: x}`njob:`n  <<: *b`n  name: build`nsteps:`n  - one`n  - [a, {k: v}, x: y]`n  -`nempty:`n? long`n: value`nalias: *b`n"
+        Get-Place $text $Path -Key:$Key | Should -BeExactly $Wanted
+    }
+
+    It 'places each document where its value starts, or its --' {
+        $text = "--- 5`n--- `na: 1`n---`n- x`n"
+        @(0..2 | ForEach-Object { Get-Place $text @() -Document $_ }) | Should -BeExactly @('1:5', '3:1', '5:1')
+        Get-Place $text @('a') -Document 1 | Should -BeExactly '3:4'
+    }
 }
 
 Describe 'Get-LdoYamlValue' {
@@ -303,6 +348,20 @@ Describe 'Get-LdoYamlValue' {
 Describe 'Shared cases: checking YAML' {
     It '<Name>' -ForEach $checkCases {
         $found = @(Get-CheckNote $Case.text) -join "`n"
+        $wanted = @(foreach ($note in $Case.notes) { "$($note[0]):$($note[1]):$($note[2]):$($note[3]): $($note[4])" }) -join "`n"
+        [string]::Equals($found, $wanted) | Should -BeTrue -Because "it found:`n$found`nand the case wants:`n$wanted"
+    }
+}
+
+Describe 'Shared cases: checking YAML against a JSON Schema' {
+    BeforeAll {
+        $schemas = (ConvertFrom-LdoJson -Path (Join-Path $PSScriptRoot 'shared' 'json-schema.json')).schemas
+        $json = (Get-Module LibreDevOpsHelpers).NestedModules | Where-Object Name -EQ 'LibreDevOpsHelpers.Json'
+    }
+
+    It '<Name>' -ForEach $schemaCases {
+        $schema = & $json { param($Document, $Name) [LdoJsonSchema]::new($Document, $Name) } $schemas[$Case.schema] $Case.schema
+        $found = @(Get-CheckNote $Case.yaml $schema) -join "`n"
         $wanted = @(foreach ($note in $Case.notes) { "$($note[0]):$($note[1]):$($note[2]):$($note[3]): $($note[4])" }) -join "`n"
         [string]::Equals($found, $wanted) | Should -BeTrue -Because "it found:`n$found`nand the case wants:`n$wanted"
     }
@@ -401,5 +460,48 @@ Describe 'Test-LdoYaml' {
         $empty = Join-Path $TestDrive 'empty'
         New-Item -ItemType Directory -Path $empty -Force | Out-Null
         { Test-LdoYaml -Path $empty } | Should -Throw -ExpectedMessage "no .yaml or .yml files under $empty"
+    }
+}
+
+Describe 'Test-LdoYaml -SchemaPath' {
+    BeforeAll {
+        $schemaFile = Join-Path $TestDrive 'rule.schema.json'
+        Set-Content -LiteralPath $schemaFile -NoNewline -Value @'
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["name"],
+  "properties": {
+    "name": {"type": "string"},
+    "status": {"enum": ["enabled", "disabled"]},
+    "old": {"deprecated": true, "description": "Use status instead."}
+  }
+}
+'@
+        $rules = Join-Path $TestDrive 'schema-rules'
+        New-Item -ItemType Directory -Path $rules -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $rules 'rule.yaml') -Value "name: 5`nstatuss: enabled`n" -NoNewline
+    }
+
+    It 'places each problem at the key or value at fault' {
+        $found = @(Test-LdoYaml -Path $rules -SchemaPath $schemaFile | ForEach-Object { "$(Split-Path -Leaf $_.File) $($_.Line):$($_.Column) $($_.Severity) $($_.Rule): $($_.Message)" })
+        $found | Should -BeExactly @(
+            'rule.yaml 1:7 error schema-type: name: should be text, but is the number 5'
+            'rule.yaml 2:1 error schema-unknown-key: statuss: not a key here: did you mean status?'
+        )
+    }
+
+    It 'checks values as YAML 1.2 reads them, warning where other readers differ' {
+        $found = @(Test-LdoYaml -Content "name: a`nstatus: on`n" -SchemaPath $schemaFile | ForEach-Object { "$($_.Line):$($_.Column) $($_.Rule)" })
+        $found | Should -BeExactly @('2:9 boolean-word', '2:9 schema-enum')
+    }
+
+    It 'warns of what the schema marks deprecated, which only -Strict fails' {
+        Test-LdoYaml -Content "name: a`nold: 1`n" -SchemaPath $schemaFile -Quiet | Should -BeTrue
+        Test-LdoYaml -Content "name: a`nold: 1`n" -SchemaPath $schemaFile -Quiet -Strict | Should -BeFalse
+    }
+
+    It 'checks against the schema only YAML it can read' {
+        @(Test-LdoYaml -Content "name: [5`n" -SchemaPath $schemaFile).Rule | Should -BeExactly @('not-yaml')
     }
 }

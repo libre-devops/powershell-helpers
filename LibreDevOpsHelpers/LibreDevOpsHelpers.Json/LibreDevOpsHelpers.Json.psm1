@@ -602,6 +602,73 @@ class LdoJsonWalk {
     }
 }
 
+class LdoJsonOpen {
+    # An object or array being read, for placing what is in it: where it is, and what of it has
+    # been read.
+    [object[]]$Path
+    [bool]$IsObject
+    [int]$Items
+    [bool]$HasKey
+    [string]$Key
+    [int]$KeyAt
+
+    LdoJsonOpen([object[]]$path, [bool]$isObject) {
+        $this.Path = $path
+        $this.IsObject = $isObject
+    }
+}
+
+class LdoJsonPlaces {
+    # Where each key and value in valid JSON starts, as offsets, by Where(document, path): the
+    # key's and the value's (for a list item or a document, both its own). A key given twice is
+    # placed where it was given last, as the value read is the last.
+    [System.Collections.Generic.Dictionary[string, int[]]]$Found = [System.Collections.Generic.Dictionary[string, int[]]]::new([System.StringComparer]::Ordinal)
+    [System.Collections.Generic.List[LdoJsonOpen]]$Open = [System.Collections.Generic.List[LdoJsonOpen]]::new()
+    [int]$Document = -1
+
+    LdoJsonPlaces([LdoJsonTokens]$tokens) {
+        for ($i = 0; $i -lt $tokens.Count; $i++) {
+            $text = $tokens.Text[$i]
+            if ($tokens.Kind[$i] -cne 'space' -and $text -cne ':' -and $text -cne ',') { $this.Token($text, $tokens.Offset[$i]) }
+        }
+    }
+
+    static [string] Where([int]$document, [object[]]$path) {
+        return "$document|" + [LdoJsonSchema]::PathKey($path)
+    }
+
+    [void] Token([string]$text, [int]$offset) {
+        if ($text -ceq '}' -or $text -ceq ']') {
+            $this.Open.RemoveAt($this.Open.Count - 1)
+            return
+        }
+        $inside = $null
+        if ($this.Open.Count -gt 0) { $inside = $this.Open[$this.Open.Count - 1] }
+        if ($null -ne $inside -and $inside.IsObject -and -not $inside.HasKey) {
+            $inside.Key = [LdoJsonReader]::DecodeString($text, $offset)
+            $inside.KeyAt = $offset
+            $inside.HasKey = $true
+            return
+        }
+        $path = [object[]]@()
+        $keyAt = $offset
+        if ($null -eq $inside) {
+            $this.Document++
+        }
+        elseif ($inside.HasKey) {
+            $path = [LdoJsonSchema]::Extended($inside.Path, $inside.Key)
+            $keyAt = $inside.KeyAt
+            $inside.HasKey = $false
+        }
+        else {
+            $path = [LdoJsonSchema]::Extended($inside.Path, $inside.Items)
+            $inside.Items++
+        }
+        $this.Found[[LdoJsonPlaces]::Where($this.Document, $path)] = [int[]]@($keyAt, $offset)
+        if ($text -ceq '{' -or $text -ceq '[') { $this.Open.Add([LdoJsonOpen]::new($path, $text -ceq '{')) }
+    }
+}
+
 class LdoJsonText {
     # Reading (strictly or repaired), checking and expanding: core.json_text's parse, check and
     # expand.
@@ -687,6 +754,12 @@ class LdoJsonText {
     # What is wrong with the text as JSON, in order: errors where it is not JSON (most of which
     # repairing fixes), and warnings where it is, but a reader may lose or refuse part of it.
     static [LdoJsonNote[]] Check([string]$text) {
+        return [LdoJsonText]::Check($text, $null)
+    }
+
+    # The same, and with a schema (an LdoJsonSchema), what each document of valid JSON breaks of
+    # it, each problem placed at the key or value at fault.
+    static [LdoJsonNote[]] Check([string]$text, [object]$schema) {
         $notes = [System.Collections.Generic.List[LdoJsonNote]]::new()
         if ([LdoJsonText]::HasBom($text)) {
             $notes.Add([LdoJsonNote]::new(1, 1, 'warning', 'byte-order-mark', "a byte order mark: Python's json and Go's encoding/json refuse it"))
@@ -700,9 +773,33 @@ class LdoJsonText {
         foreach ($repair in $walk.Repairs) { $notes.Add($repair.Problem()) }
         $notes.AddRange([LdoJsonText]::DecodeProblems($walk))
         $notes.AddRange($walk.KeyNotes($false))
+        if ($null -ne $schema -and -not [LdoJsonText]::HasError($notes)) {
+            $notes.AddRange([LdoJsonText]::SchemaNotes($schema, $text, $walk))
+        }
         # A stable sort, by line and then column, as Python's sorted is.
         $key = [System.Func[LdoJsonNote, long]] { param($note) [long]$note.Line * 4294967296 + $note.Column }
         return [System.Linq.Enumerable]::ToArray([System.Linq.Enumerable]::OrderBy($notes, $key))
+    }
+
+    static [bool] HasError([System.Collections.Generic.List[LdoJsonNote]]$notes) {
+        foreach ($note in $notes) { if ($note.Severity -ceq 'error') { return $true } }
+        return $false
+    }
+
+    static [LdoJsonNote[]] SchemaNotes([object]$schema, [string]$text, [LdoJsonWalk]$walk) {
+        $places = [LdoJsonPlaces]::new($walk.Tokens)
+        $documents = [LdoJsonText]::ParseStrict($text).Documents
+        $notes = [System.Collections.Generic.List[LdoJsonNote]]::new()
+        for ($i = 0; $i -lt $documents.Count; $i++) {
+            foreach ($problem in $schema.Check($documents[$i])) {
+                $written = $places.Found[[LdoJsonPlaces]::Where($i, $problem.Path)]
+                $offset = $written[1]
+                if ($problem.Key) { $offset = $written[0] }
+                $at = $walk.Lines.At($offset)
+                $notes.Add([LdoJsonNote]::new($at[0], $at[1], $problem.Severity, $problem.Rule, $problem.Message))
+            }
+        }
+        return $notes.ToArray()
     }
 
     # Where the text is still not JSON once repaired: what repairing cannot fix.
@@ -747,7 +844,7 @@ class LdoJsonText {
     static [object] Expand([object]$value, [int[]]$counter) {
         if ($value -is [System.Collections.IDictionary]) {
             $result = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
-            foreach ($key in $value.Keys) { $result[[string]$key] = [LdoJsonText]::Expand($value[$key], $counter) }
+            foreach ($key in $value.get_Keys()) { $result[[string]$key] = [LdoJsonText]::Expand($value[$key], $counter) }
             return $result
         }
         if ($value -is [System.Collections.IList]) {
@@ -923,7 +1020,7 @@ class LdoFieldPath {
             for ($i = 0; $i -lt $value.Count; $i++) { $each.Add([LdoFieldMatch]::new("$($current.Path)[$i]", $value[$i])) }
         }
         elseif ($value -is [System.Collections.IDictionary]) {
-            foreach ($key in $value.Keys) { $each.Add([LdoFieldMatch]::new([LdoFieldPath]::KeyPath($current.Path, [string]$key), $value[$key])) }
+            foreach ($key in $value.get_Keys()) { $each.Add([LdoFieldMatch]::new([LdoFieldPath]::KeyPath($current.Path, [string]$key), $value[$key])) }
         }
         return $each.ToArray()
     }
@@ -943,8 +1040,8 @@ class LdoFieldPath {
         $where = if ($match.Path) { "$($match.Path) is" } else { 'the document is' }
         $value = $match.Value
         if ($value -is [System.Collections.IDictionary]) {
-            if ($value.Count -eq 0) { return "$where an empty object" }
-            $keys = [string[]]@($value.Keys)
+            if ($value.get_Count() -eq 0) { return "$where an empty object" }
+            $keys = [string[]]@($value.get_Keys())
             $shown = [System.Collections.Generic.List[string]]::new()
             for ($i = 0; $i -lt [Math]::Min($keys.Count, [LdoFieldPath]::KeysShown); $i++) { $shown.Add([LdoFieldPath]::KeyPath('', $keys[$i])) }
             $more = ''
@@ -999,8 +1096,8 @@ class LdoJsonData {
             'number' { return [LdoJsonData]::SameNumber($left, $right) }
             'string' { return [string]::Equals([string]$left, [string]$right) }  # ordinal: -ceq ignores control characters
             'object' {
-                if ($left.Count -ne $right.Count) { return $false }
-                foreach ($key in $left.Keys) {
+                if ($left.get_Count() -ne $right.get_Count()) { return $false }
+                foreach ($key in $left.get_Keys()) {
                     if (-not $right.Contains($key) -or -not [LdoJsonData]::Same($left[$key], $right[$key])) { return $false }
                 }
                 return $true
@@ -1041,7 +1138,7 @@ class LdoJsonData {
         if ($value -is [string] -or $value -is [bool] -or [LdoJsonData]::IsNumber($value)) { return $value }
         if ($value -is [System.Collections.IDictionary]) {
             $result = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
-            foreach ($key in $value.Keys) { $result[[string]$key] = [LdoJsonData]::Convert($value[$key]) }
+            foreach ($key in $value.get_Keys()) { $result[[string]$key] = [LdoJsonData]::Convert($value[$key]) }
             return $result
         }
         if ($value -is [System.Management.Automation.PSCustomObject]) {
@@ -1133,7 +1230,7 @@ class LdoJsonMerger {
     [object] Deep([object]$target, [object]$value, [string]$path) {
         if ($target -is [System.Collections.IDictionary] -and $value -is [System.Collections.IDictionary]) {
             $result = [LdoJsonMerger]::Copy($target)
-            foreach ($key in $value.Keys) {
+            foreach ($key in $value.get_Keys()) {
                 $where = [LdoFieldPath]::KeyPath($path, [string]$key)
                 if ($result.Contains($key)) {
                     $result[$key] = $this.Deep($result[$key], $value[$key], $where)
@@ -1155,7 +1252,7 @@ class LdoJsonMerger {
         if ($value -isnot [System.Collections.IDictionary]) { return $this.Replaced($target, $value, $path) }
         if ($target -isnot [System.Collections.IDictionary]) { return $this.Replaced($target, [LdoJsonMerger]::WithoutNulls($value), $path) }
         $result = [LdoJsonMerger]::Copy($target)
-        foreach ($key in $value.Keys) {
+        foreach ($key in $value.get_Keys()) {
             $where = [LdoFieldPath]::KeyPath($path, [string]$key)
             $item = $value[$key]
             if ($null -eq $item) {
@@ -1244,7 +1341,7 @@ class LdoJsonMerger {
 
     static [System.Collections.Specialized.OrderedDictionary] Copy([System.Collections.IDictionary]$value) {
         $result = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
-        foreach ($key in $value.Keys) { $result[[string]$key] = $value[$key] }
+        foreach ($key in $value.get_Keys()) { $result[[string]$key] = $value[$key] }
         return $result
     }
 
@@ -1253,10 +1350,895 @@ class LdoJsonMerger {
     static [object] WithoutNulls([object]$value) {
         if ($value -isnot [System.Collections.IDictionary]) { return $value }
         $result = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
-        foreach ($key in $value.Keys) {
+        foreach ($key in $value.get_Keys()) {
             if ($null -ne $value[$key]) { $result[[string]$key] = [LdoJsonMerger]::WithoutNulls($value[$key]) }
         }
         return $result
+    }
+}
+
+# JSON Schema ---------------------------------------------------------------------------------
+#
+# A JSON Schema, checked with nothing installed: what a document breaks of it, each problem
+# with the path to the value at fault and a message a person can act on. The twin of the ldo
+# CLI's core.json_schema: the cases in tests/shared/json-schema.json are the contract both meet.
+#
+# It checks the keywords of draft 7, and those later drafts share with it: type, enum, const,
+# required, properties, patternProperties, additionalProperties, items (one schema for every
+# item), minItems, maxItems, uniqueItems, minLength, maxLength, pattern, minimum, maximum,
+# exclusiveMinimum, exclusiveMaximum, multipleOf (a whole number), minProperties,
+# maxProperties, allOf, anyOf, oneOf, not, if, then, else, $ref within the schema ($defs or
+# definitions), and deprecated, a warning. A $ref sits beside its siblings, as in later drafts.
+# A schema using what it cannot check is refused, naming the keyword and where it is: a $ref to
+# another file or a URL (nothing is fetched), unevaluatedProperties, prefixItems and the like.
+# A pattern is read as ECMA 262 reads it: \d is 0 to 9 only, and $ is the end of the text.
+#
+# A map's keys are read with get_Keys() and get_Count(): .Keys on a dictionary holding a key
+# named Keys gives that key's value.
+
+class LdoJsonSchemaProblem {
+    # What a document breaks of a schema: the path to the value at fault (keys and item
+    # numbers), whether it is placed at the value's key (or at the map or list it is about)
+    # rather than the value, and how much it matters, by which rule, and why.
+    [object[]]$Path
+    [bool]$Key
+    [string]$Severity
+    [string]$Rule
+    [string]$Message
+
+    LdoJsonSchemaProblem([object[]]$path, [bool]$key, [string]$severity, [string]$rule, [string]$message) {
+        $this.Path = $path
+        $this.Key = $key
+        $this.Severity = $severity
+        $this.Rule = $rule
+        $this.Message = $message
+    }
+}
+
+class LdoJsonSchemaError : System.FormatException {
+    # A schema that cannot be read or used, and what to do about it, if anything.
+    [string]$Hint
+
+    LdoJsonSchemaError([string]$message, [string]$hint) : base($message) {
+        $this.Hint = $hint
+    }
+}
+
+class LdoJsonSchema {
+    # A JSON Schema, checked once for what it uses, to check documents against.
+
+    # What each keyword holds, for checking a schema before it is used.
+    static [string[]]$Schemas = @('additionalProperties', 'items', 'not', 'if', 'then', 'else')
+    static [string[]]$SchemaMaps = @('properties', 'patternProperties', '$defs', 'definitions')
+    static [string[]]$SchemaLists = @('allOf', 'anyOf', 'oneOf')
+    static [string[]]$Counts = @('minItems', 'maxItems', 'minLength', 'maxLength', 'minProperties', 'maxProperties')
+    static [string[]]$Limits = @('minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum')
+    static [string[]]$Flags = @('uniqueItems', 'deprecated')
+    static [string[]]$Others = @('$ref', 'type', 'enum', 'const', 'required', 'pattern', 'multipleOf')
+    # Keywords that change what is valid, which this does not check.
+    static [string[]]$Refused = @('unevaluatedProperties', 'unevaluatedItems', 'prefixItems', 'additionalItems',
+        'contains', 'minContains', 'maxContains', 'propertyNames', 'dependentRequired', 'dependentSchemas',
+        'dependencies', '$dynamicRef', '$dynamicAnchor', '$recursiveRef', '$recursiveAnchor')
+    static [string]$RefusedHint = "this checks draft 7's keywords, and those later drafts share with it; check the files with a tool that reads the whole of the schema's draft"
+    # The types, as a message names them, in the order a refusal lists them.
+    static [string[]]$TypeNames = @('string', 'integer', 'number', 'boolean', 'null', 'object', 'array')
+    static [string[]]$TypeWords = @('text', 'a whole number', 'a number', 'true or false', 'null', 'a map', 'a list')
+    # What a $ref names when it names nothing.
+    static [object]$Nothing = [object]::new()
+
+    [string]$Name
+    [object]$Root
+    [string]$Id = ''
+    [System.Collections.Generic.Dictionary[string, regex]]$Patterns = [System.Collections.Generic.Dictionary[string, regex]]::new([System.StringComparer]::Ordinal)
+    [System.Collections.Generic.HashSet[object]]$Walked = [System.Collections.Generic.HashSet[object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+
+    LdoJsonSchema([object]$document, [string]$name) {
+        $this.Name = $name
+        $this.Root = $document
+        if ($document -is [System.Collections.IDictionary] -and $document.Contains('$id') -and $document['$id'] -is [string]) {
+            $this.Id = ([string]$document['$id']).TrimEnd([char]'#')
+        }
+        $this.Walk($document, '#')
+    }
+
+    # Everything the value breaks of the schema.
+    [LdoJsonSchemaProblem[]] Check([object]$value) {
+        return [LdoJsonSchemaChecker]::new($this).Problems($this.Root, $value, [object[]]@())
+    }
+
+    # The schema a $ref names, already known to be in this one.
+    [object] Resolve([string]$ref) {
+        return $this.Target($ref, '')
+    }
+
+    # Whether a pattern, already read, matches somewhere in the text.
+    [bool] Search([string]$pattern, [string]$text) {
+        return $this.Patterns[$pattern].IsMatch($text)
+    }
+
+    # Checking the schema -----------------------------------------------------------------------
+
+    [LdoJsonSchemaError] Refuse([string]$what, [string]$pointer, [string]$hint) {
+        return [LdoJsonSchemaError]::new("cannot use the schema $($this.Name): $what ($pointer)", $hint)
+    }
+
+    [void] Walk([object]$node, [string]$pointer) {
+        if ($node -is [bool] -or $this.Walked.Contains($node)) { return }
+        if ($node -isnot [System.Collections.IDictionary]) {
+            throw $this.Refuse('not a schema (a map, or true or false)', $pointer, '')
+        }
+        [void]$this.Walked.Add($node)
+        foreach ($keyword in @($node.get_Keys())) {
+            $where = "$pointer/$([LdoJsonSchema]::Escaped([string]$keyword))"
+            if ([LdoJsonSchema]::Refused -ccontains $keyword) {
+                throw $this.Refuse("$keyword, which this does not check", $where, [LdoJsonSchema]::RefusedHint)
+            }
+            $this.Keyword([string]$keyword, $node[$keyword], $where)
+        }
+    }
+
+    [void] Keyword([string]$keyword, [object]$value, [string]$where) {
+        if ([LdoJsonSchema]::Schemas -ccontains $keyword) {
+            if ($keyword -ceq 'items' -and $value -is [System.Collections.IList]) {
+                throw $this.Refuse('items as a list (a tuple), which this does not check', $where, [LdoJsonSchema]::RefusedHint)
+            }
+            $this.Walk($value, $where)
+        }
+        elseif ([LdoJsonSchema]::SchemaMaps -ccontains $keyword) {
+            $this.SchemaMap($keyword, $value, $where)
+        }
+        elseif ([LdoJsonSchema]::SchemaLists -ccontains $keyword) {
+            if ($value -isnot [System.Collections.IList] -or $value.Count -eq 0) {
+                throw $this.Refuse("$keyword that is not a list of schemas", $where, '')
+            }
+            for ($i = 0; $i -lt $value.Count; $i++) { $this.Walk($value[$i], "$where/$i") }
+        }
+        elseif ([LdoJsonSchema]::Counts -ccontains $keyword) {
+            if (-not [LdoJsonSchema]::IsWhole($value) -or $value -lt 0) {
+                throw $this.Refuse("$keyword that is not a whole number of 0 or more", $where, '')
+            }
+        }
+        elseif ([LdoJsonSchema]::Limits -ccontains $keyword) {
+            $this.Limit($keyword, $value, $where)
+        }
+        elseif ([LdoJsonSchema]::Flags -ccontains $keyword) {
+            if ($value -isnot [bool]) { throw $this.Refuse("$keyword that is not true or false", $where, '') }
+        }
+        elseif ([LdoJsonSchema]::Others -ccontains $keyword) {
+            $this.Other($keyword, $value, $where)
+        }
+    }
+
+    [void] SchemaMap([string]$keyword, [object]$value, [string]$where) {
+        if ($value -isnot [System.Collections.IDictionary]) {
+            throw $this.Refuse("$keyword that is not a map of schemas", $where, '')
+        }
+        foreach ($entry in @($value.get_Keys())) {
+            if ($keyword -ceq 'patternProperties') { $this.Pattern([string]$entry, $where) }
+            $this.Walk($value[$entry], "$where/$([LdoJsonSchema]::Escaped([string]$entry))")
+        }
+    }
+
+    [void] Limit([string]$keyword, [object]$value, [string]$where) {
+        if ($value -is [bool] -and $keyword.StartsWith('exclusive', [System.StringComparison]::Ordinal)) {
+            throw $this.Refuse("$keyword as true or false, draft 4's form, where this reads the number later drafts write", $where, '')
+        }
+        if (-not [LdoJsonSchema]::IsNumber($value)) { throw $this.Refuse("$keyword that is not a number", $where, '') }
+    }
+
+    [void] Other([string]$keyword, [object]$value, [string]$where) {
+        switch -CaseSensitive ($keyword) {
+            '$ref' {
+                if ($value -isnot [string]) { throw $this.Refuse('a $ref that is not text', $where, '') }
+                $this.Walk($this.Target($value, $where), $where)
+            }
+            'type' { $this.TypeKeyword($value, $where) }
+            'enum' {
+                if ($value -isnot [System.Collections.IList]) { throw $this.Refuse('an enum that is not a list', $where, '') }
+            }
+            'required' {
+                $names = $value -is [System.Collections.IList]
+                if ($names) { foreach ($entry in $value) { if ($entry -isnot [string]) { $names = $false } } }
+                if (-not $names) { throw $this.Refuse('required that is not a list of key names', $where, '') }
+            }
+            'pattern' {
+                if ($value -isnot [string]) { throw $this.Refuse('a pattern that is not text', $where, '') }
+                $this.Pattern($value, $where)
+            }
+            'multipleOf' {
+                if (-not [LdoJsonSchema]::IsWhole($value) -or $value -lt 1) {
+                    throw $this.Refuse('a multipleOf that is not a whole number above 0, which this does not check', $where, [LdoJsonSchema]::RefusedHint)
+                }
+            }
+        }
+    }
+
+    [void] TypeKeyword([object]$value, [string]$where) {
+        $names = [object[]]@(, $value)
+        if ($value -is [System.Collections.IList]) { $names = [object[]]$value }
+        $known = $names.Count -gt 0
+        foreach ($entry in $names) {
+            if ($entry -isnot [string] -or [LdoJsonSchema]::TypeNames -cnotcontains $entry) { $known = $false }
+        }
+        if (-not $known) {
+            throw $this.Refuse("a type that is not one of $([LdoJsonSchema]::Choices([LdoJsonSchema]::TypeNames, 'or'))", $where, '')
+        }
+    }
+
+    [void] Pattern([string]$pattern, [string]$where) {
+        if ($this.Patterns.ContainsKey($pattern)) { return }
+        try {
+            $this.Patterns[$pattern] = [regex]::new([LdoJsonSchema]::DotNetPattern($pattern), [System.Text.RegularExpressions.RegexOptions]::ECMAScript)
+        }
+        catch {
+            throw $this.Refuse("the pattern $pattern, which cannot be read as a regular expression here", $where, '')
+        }
+    }
+
+    [object] Target([string]$ref, [string]$where) {
+        $target = $ref
+        if ($this.Id -and ([string]::Equals($ref, $this.Id) -or $ref.StartsWith($this.Id + '#', [System.StringComparison]::Ordinal))) {
+            $target = $ref.Substring($this.Id.Length)
+            if (-not $target) { $target = '#' }
+        }
+        if (-not $target.StartsWith('#', [System.StringComparison]::Ordinal)) {
+            throw $this.Refuse("the reference $ref, to another file or a URL, which is not read here", $where,
+                "copy what it names into this schema's `$defs, and refer to it there")
+        }
+        if ($target -cne '#' -and -not $target.StartsWith('#/', [System.StringComparison]::Ordinal)) {
+            throw $this.Refuse("the reference $ref, by an anchor's name, which is not read", $where, '')
+        }
+        $node = $this.Root
+        if ($target -ceq '#') { return $node }
+        foreach ($part in $target.Substring(2).Split('/')) {
+            $node = [LdoJsonSchema]::Step($node, [System.Uri]::UnescapeDataString($part).Replace('~1', '/').Replace('~0', '~'))
+            if ([object]::ReferenceEquals($node, [LdoJsonSchema]::Nothing)) {
+                throw $this.Refuse("the reference $ref, which names nothing in the schema", $where, '')
+            }
+        }
+        return $node
+    }
+
+    static [object] Step([object]$node, [string]$part) {
+        if ($node -is [System.Collections.IDictionary]) {
+            if ($node.Contains($part)) { return $node[$part] }
+            return [LdoJsonSchema]::Nothing
+        }
+        if ($node -is [System.Collections.IList] -and $part -cmatch '\A[0-9]+\z' -and $part.Length -lt 10 -and [int]$part -lt $node.Count) {
+            return $node[[int]$part]
+        }
+        return [LdoJsonSchema]::Nothing
+    }
+
+    # An ECMA 262 pattern as .NET's ECMAScript mode reads it alike: $ the end of the text (.NET's
+    # also matches before a final line break).
+    static [string] DotNetPattern([string]$pattern) {
+        $written = [System.Text.StringBuilder]::new()
+        $inClass = $false
+        $at = 0
+        while ($at -lt $pattern.Length) {
+            $char = $pattern[$at]
+            if ($char -ceq [char]'\' -and $at + 1 -lt $pattern.Length) {
+                [void]$written.Append($pattern, $at, 2)
+                $at += 2
+                continue
+            }
+            if ($inClass) { $inClass = $char -cne [char]']' }
+            elseif ($char -ceq [char]'[') { $inClass = $true }
+            elseif ($char -ceq [char]'$') {
+                [void]$written.Append('\z')
+                $at++
+                continue
+            }
+            [void]$written.Append($char)
+            $at++
+        }
+        return $written.ToString()
+    }
+
+    # A key as a JSON Pointer writes it.
+    static [string] Escaped([string]$name) {
+        return $name.Replace('~', '~0').Replace('/', '~1')
+    }
+
+    # Values ------------------------------------------------------------------------------------
+
+    static [bool] IsWhole([object]$value) {
+        return $value -is [int] -or $value -is [long] -or $value -is [System.Numerics.BigInteger]
+    }
+
+    static [bool] IsNumber([object]$value) {
+        return [LdoJsonSchema]::IsWhole($value) -or $value -is [double]
+    }
+
+    # Whether the type name takes the value: a whole number is a number, and a float with
+    # nothing after the point is a whole number, as JSON Schema counts them.
+    static [bool] Admits([string]$name, [object]$value) {
+        switch -CaseSensitive ($name) {
+            'integer' { return [LdoJsonSchema]::IsWhole($value) -or ($value -is [double] -and [double]::IsFinite($value) -and [Math]::Floor($value) -eq $value) }
+            'number' { return [LdoJsonSchema]::IsNumber($value) }
+            'null' { return $null -eq $value }
+            'boolean' { return $value -is [bool] }
+            'string' { return $value -is [string] }
+            'object' { return $value -is [System.Collections.IDictionary] }
+        }
+        return $value -is [System.Collections.IList]
+    }
+
+    # A number exactly: a whole one (or a float with nothing after the point) as a BigInteger,
+    # else the float.
+    static [object] Exact([object]$value) {
+        if ([LdoJsonSchema]::IsWhole($value)) { return [System.Numerics.BigInteger]$value }
+        $float = [double]$value
+        if ([double]::IsFinite($float) -and [Math]::Floor($float) -eq $float) { return [System.Numerics.BigInteger]::new($float) }
+        return $float
+    }
+
+    # -1, 0 or 1 as the first number is less than, the same as or more than the second, exactly,
+    # as Python compares a whole number with a float; 2 when they cannot be compared (NaN).
+    static [int] Order([object]$first, [object]$second) {
+        $a = [LdoJsonSchema]::Exact($first)
+        $b = [LdoJsonSchema]::Exact($second)
+        if ($a -is [System.Numerics.BigInteger] -and $b -is [System.Numerics.BigInteger]) {
+            return [Math]::Sign([System.Numerics.BigInteger]::Compare($a, $b))
+        }
+        if (($a -is [double] -and [double]::IsNaN($a)) -or ($b -is [double] -and [double]::IsNaN($b))) { return 2 }
+        # A whole number too big for a float is still less than infinity.
+        if ($a -is [double] -and [double]::IsInfinity($a) -and $b -isnot [double]) { return [Math]::Sign($a) }
+        if ($b -is [double] -and [double]::IsInfinity($b) -and $a -isnot [double]) { return [Math]::Sign(-$b) }
+        # Otherwise one has a fraction, so is small enough for a float to order it exactly.
+        return [Math]::Sign(([double]$a).CompareTo([double]$b))
+    }
+
+    # JSON's equality: true is not 1, 1 is 1.0, and a map's keys in any order.
+    static [bool] Same([object]$first, [object]$second) {
+        if ($first -is [bool] -or $second -is [bool]) {
+            return $first -is [bool] -and $second -is [bool] -and $first -eq $second
+        }
+        if ([LdoJsonSchema]::IsNumber($first) -and [LdoJsonSchema]::IsNumber($second)) {
+            return [LdoJsonSchema]::Order($first, $second) -eq 0
+        }
+        if ($first -is [System.Collections.IList] -and $second -is [System.Collections.IList]) {
+            if ($first.Count -ne $second.Count) { return $false }
+            for ($i = 0; $i -lt $first.Count; $i++) {
+                if (-not [LdoJsonSchema]::Same($first[$i], $second[$i])) { return $false }
+            }
+            return $true
+        }
+        if ($first -is [System.Collections.IDictionary] -and $second -is [System.Collections.IDictionary]) {
+            if ($first.get_Count() -ne $second.get_Count()) { return $false }
+            foreach ($key in @($first.get_Keys())) {
+                if (-not $second.Contains($key) -or -not [LdoJsonSchema]::Same($first[$key], $second[$key])) { return $false }
+            }
+            return $true
+        }
+        if ($null -eq $first -or $null -eq $second) { return $null -eq $first -and $null -eq $second }
+        return $first -is [string] -and $second -is [string] -and [string]::Equals($first, $second)
+    }
+
+    # How many characters text holds, a pair of surrogates one, as Python counts them.
+    static [int] Length([string]$text) {
+        $length = $text.Length
+        for ($i = 1; $i -lt $text.Length; $i++) {
+            if ([char]::IsLowSurrogate($text[$i]) -and [char]::IsHighSurrogate($text[$i - 1])) { $length-- }
+        }
+        return $length
+    }
+
+    # Messages ----------------------------------------------------------------------------------
+
+    # The path to a value, written as the get commands read one.
+    static [string] Subject([object[]]$path) {
+        if ($path.Count -eq 0) { return 'the document' }
+        $written = ''
+        foreach ($step in $path) {
+            if ($step -is [string]) { $written = [LdoFieldPath]::KeyPath($written, $step) } else { $written = $written + '[' + $step + ']' }
+        }
+        return $written
+    }
+
+    # A value as YAML writes it, when it is a scalar on one line.
+    static [string] Shown([object]$value) {
+        if ($value -is [System.Collections.IDictionary]) { return 'a map' }
+        if ($value -is [System.Collections.IList]) { return 'a list' }
+        if ($value -is [string] -and $value.Contains("`n")) {
+            $lines = ([regex]::Matches($value, "`n")).Count
+            if (-not $value.EndsWith("`n", [System.StringComparison]::Ordinal)) { $lines++ }
+            return "text of $([LdoJsonSchema]::Counted($lines, 'line'))"
+        }
+        # The Yaml module's writer, as the ldo CLI shows a value with its YAML writer.
+        return (ConvertTo-LdoYaml -InputObject $value).TrimEnd([char]10)
+    }
+
+    # What a value is, for a message saying what it should have been.
+    static [string] What([object]$value) {
+        if ($value -is [string]) {
+            if ($value.Contains("`n")) { return [LdoJsonSchema]::Shown($value) }
+            return "the text $([LdoJsonSchema]::Shown($value))"
+        }
+        if ([LdoJsonSchema]::IsNumber($value)) { return "the number $([LdoJsonSchema]::Shown($value))" }
+        return [LdoJsonSchema]::Shown($value)
+    }
+
+    # The schema's own description of a value, to follow a message about it.
+    static [string] About([object]$node) {
+        if ($node -isnot [System.Collections.IDictionary] -or -not $node.Contains('description') -or $node['description'] -isnot [string]) { return '' }
+        $text = [regex]::Replace(([string]$node['description']).Trim([char[]]@(' ', "`t", "`r", "`n")), '[ \t\r\n]+', ' ')
+        if ($text.EndsWith('.', [System.StringComparison]::Ordinal)) { $text = $text.Substring(0, $text.Length - 1) }
+        if ($text) { return " ($text)" }
+        return ''
+    }
+
+    # a, b or c, or with and.
+    static [string] Choices([string[]]$items, [string]$word) {
+        if ($items.Count -eq 1) { return $items[0] }
+        return ($items[0..($items.Count - 2)] -join ', ') + " $word " + $items[-1]
+    }
+
+    static [string] Counted([int]$number, [string]$noun) {
+        if ($number -eq 1) { return "$number $noun" }
+        return "$number ${noun}s"
+    }
+
+    # The name the word was most likely meant to be: the same but for case, else within a few
+    # letters (a third of its length, at least one), the first of the nearest. Null if none: an
+    # object, as a [string] method would give '' for null.
+    static [object] Close([string]$word, [string[]]$names) {
+        $lowered = [LdoJsonSchema]::CodePoints([LdoJsonSchema]::AsciiLower($word))
+        $best = $null
+        $nearest = [Math]::Max(1, [Math]::Floor($lowered.Count / 3)) + 1
+        foreach ($candidate in $names) {
+            $distance = [LdoJsonSchema]::Distance($lowered, [LdoJsonSchema]::CodePoints([LdoJsonSchema]::AsciiLower($candidate)))
+            if ($distance -lt $nearest) {
+                $best = $candidate
+                $nearest = $distance
+            }
+        }
+        return $best
+    }
+
+    static [string] AsciiLower([string]$text) {
+        $chars = $text.ToCharArray()
+        for ($i = 0; $i -lt $chars.Count; $i++) {
+            $code = [int]$chars[$i]
+            if ($code -ge 65 -and $code -le 90) { $chars[$i] = [char]($code + 32) }
+        }
+        return [string]::new($chars)
+    }
+
+    static [int[]] CodePoints([string]$text) {
+        $points = [System.Collections.Generic.List[int]]::new()
+        for ($i = 0; $i -lt $text.Length; $i++) {
+            if ([char]::IsSurrogatePair($text, $i)) {
+                $points.Add([char]::ConvertToUtf32($text, $i))
+                $i++
+            }
+            else {
+                $points.Add([int]$text[$i])
+            }
+        }
+        return $points.ToArray()
+    }
+
+    # How many letters to add, drop or change to make one text the other (Levenshtein).
+    static [int] Distance([int[]]$first, [int[]]$second) {
+        $previous = [int[]]::new($second.Count + 1)
+        for ($j = 0; $j -le $second.Count; $j++) { $previous[$j] = $j }
+        for ($i = 1; $i -le $first.Count; $i++) {
+            $current = [int[]]::new($second.Count + 1)
+            $current[0] = $i
+            for ($j = 1; $j -le $second.Count; $j++) {
+                $cost = if ($first[$i - 1] -eq $second[$j - 1]) { 0 } else { 1 }
+                $current[$j] = [Math]::Min([Math]::Min($previous[$j] + 1, $current[$j - 1] + 1), $previous[$j - 1] + $cost)
+            }
+            $previous = $current
+        }
+        return $previous[$second.Count]
+    }
+
+    # A path with one more step: a new array, as + would flatten a step that is a list.
+    static [object[]] Extended([object[]]$path, [object]$step) {
+        $longer = [object[]]::new($path.Count + 1)
+        $path.CopyTo($longer, 0)
+        $longer[$path.Count] = $step
+        return $longer
+    }
+
+    # A path as one text, each step marked as a key or an item, to find it by.
+    static [string] PathKey([object[]]$path) {
+        $written = [System.Text.StringBuilder]::new()
+        foreach ($step in $path) {
+            if ($step -is [string]) { [void]$written.Append("k$($step.Length):$step") } else { [void]$written.Append("i$step;") }
+        }
+        return $written.ToString()
+    }
+}
+
+class LdoJsonSchemaChecker {
+    # One document checked against a schema.
+    [LdoJsonSchema]$Schema
+    # A schema met again at the same place without reading further (a $ref, or an allOf, that
+    # comes back to itself) would never end: it is passed the second time.
+    [System.Collections.Generic.Dictionary[object, System.Collections.Generic.HashSet[string]]]$Active = [System.Collections.Generic.Dictionary[object, System.Collections.Generic.HashSet[string]]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+
+    LdoJsonSchemaChecker([LdoJsonSchema]$schema) {
+        $this.Schema = $schema
+    }
+
+    # What the value, at the path, breaks of the schema node.
+    [LdoJsonSchemaProblem[]] Problems([object]$node, [object]$value, [object[]]$path) {
+        if ($node -is [bool]) {
+            if ($node) { return [LdoJsonSchemaProblem[]]@() }
+            return [LdoJsonSchemaProblem[]]@([LdoJsonSchemaChecker]::NotAllowed($path))
+        }
+        $places = $null
+        if (-not $this.Active.TryGetValue($node, [ref]$places)) {
+            $places = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+            $this.Active[$node] = $places
+        }
+        $marker = [LdoJsonSchema]::PathKey($path)
+        if (-not $places.Add($marker)) { return [LdoJsonSchemaProblem[]]@() }
+        try {
+            return $this.Keywords($node, $value, $path)
+        }
+        finally {
+            [void]$places.Remove($marker)
+        }
+    }
+
+    [LdoJsonSchemaProblem[]] Keywords([System.Collections.IDictionary]$node, [object]$value, [object[]]$path) {
+        $found = [System.Collections.Generic.List[LdoJsonSchemaProblem]]::new()
+        if ($node.Contains('deprecated') -and $node['deprecated'] -is [bool] -and $node['deprecated']) {
+            $found.Add([LdoJsonSchemaChecker]::Problem($path, 'schema-deprecated', 'is deprecated' + [LdoJsonSchema]::About($node), $true, 'warning'))
+        }
+        if ($node.Contains('$ref')) {
+            $found.AddRange($this.Problems($this.Schema.Resolve($node['$ref']), $value, $path))
+        }
+        if (-not $this.Typed($node, $value, $path, $found)) { return $found.ToArray() }
+        $this.Values($node, $value, $path, $found)
+        if ($value -is [System.Collections.IDictionary]) { $this.Map($node, $value, $path, $found) }
+        if ($value -is [System.Collections.IList]) { $this.List($node, $value, $path, $found) }
+        $this.Forms($node, $value, $path, $found)
+        return $found.ToArray()
+    }
+
+    [bool] Typed([System.Collections.IDictionary]$node, [object]$value, [object[]]$path, [System.Collections.Generic.List[LdoJsonSchemaProblem]]$found) {
+        if (-not $node.Contains('type')) { return $true }
+        $names = [LdoJsonSchemaChecker]::Names($node['type'])
+        foreach ($name in $names) {
+            if ([LdoJsonSchema]::Admits($name, $value)) { return $true }
+        }
+        $found.Add([LdoJsonSchemaChecker]::WrongType($node, $names, $value, $path))
+        return $false
+    }
+
+    # A type keyword's names: one, or a list of them.
+    static [string[]] Names([object]$type) {
+        return [string[]]@($type)
+    }
+
+    # Values --------------------------------------------------------------------------------------
+
+    [void] Values([System.Collections.IDictionary]$node, [object]$value, [object[]]$path, [System.Collections.Generic.List[LdoJsonSchemaProblem]]$found) {
+        if ($node.Contains('enum')) {
+            $allowed = $false
+            foreach ($choice in $node['enum']) {
+                if ([LdoJsonSchema]::Same($value, $choice)) { $allowed = $true }
+            }
+            if (-not $allowed) { $found.Add([LdoJsonSchemaChecker]::NotOneOf($node, $value, $path)) }
+        }
+        if ($node.Contains('const') -and -not [LdoJsonSchema]::Same($value, $node['const'])) {
+            $message = "should be $([LdoJsonSchema]::Shown($node['const'])), but is $([LdoJsonSchema]::What($value))"
+            $found.Add([LdoJsonSchemaChecker]::Problem($path, 'schema-const', $message + [LdoJsonSchema]::About($node), $false, 'error'))
+        }
+        if ($value -is [string]) { $this.Text($node, $value, $path, $found) }
+        if ([LdoJsonSchema]::IsNumber($value)) { $found.AddRange([LdoJsonSchemaChecker]::Range($node, $value, $path)) }
+    }
+
+    [void] Text([System.Collections.IDictionary]$node, [string]$value, [object[]]$path, [System.Collections.Generic.List[LdoJsonSchemaProblem]]$found) {
+        $length = [LdoJsonSchema]::Length($value)
+        if ($node.Contains('minLength') -and $length -lt $node['minLength']) {
+            $message = 'is empty'
+            if ($length -gt 0) {
+                $message = "$([LdoJsonSchema]::Shown($value)) has $([LdoJsonSchema]::Counted($length, 'character')), fewer than the $($node['minLength']) it needs"
+            }
+            $found.Add([LdoJsonSchemaChecker]::Problem($path, 'schema-length', $message + [LdoJsonSchema]::About($node), $false, 'error'))
+        }
+        if ($node.Contains('maxLength') -and $length -gt $node['maxLength']) {
+            $message = "has $([LdoJsonSchema]::Counted($length, 'character')), more than the $($node['maxLength']) it may have"
+            $found.Add([LdoJsonSchemaChecker]::Problem($path, 'schema-length', $message + [LdoJsonSchema]::About($node), $false, 'error'))
+        }
+        if ($node.Contains('pattern') -and -not $this.Schema.Search($node['pattern'], $value)) {
+            $message = "$([LdoJsonSchema]::Shown($value)) does not match $($node['pattern'])"
+            $found.Add([LdoJsonSchemaChecker]::Problem($path, 'schema-pattern', $message + [LdoJsonSchema]::About($node), $false, 'error'))
+        }
+    }
+
+    static [LdoJsonSchemaProblem[]] Range([System.Collections.IDictionary]$node, [object]$value, [object[]]$path) {
+        $shown = [LdoJsonSchema]::Shown($value)
+        $broken = [System.Collections.Generic.List[string]]::new()
+        if ($node.Contains('minimum') -and [LdoJsonSchema]::Order($value, $node['minimum']) -eq -1) {
+            $broken.Add("$shown is less than $([LdoJsonSchema]::Shown($node['minimum']))")
+        }
+        if ($node.Contains('exclusiveMinimum') -and [LdoJsonSchema]::Order($value, $node['exclusiveMinimum']) -in @(-1, 0)) {
+            $broken.Add("$shown is not more than $([LdoJsonSchema]::Shown($node['exclusiveMinimum']))")
+        }
+        if ($node.Contains('maximum') -and [LdoJsonSchema]::Order($value, $node['maximum']) -eq 1) {
+            $broken.Add("$shown is more than $([LdoJsonSchema]::Shown($node['maximum']))")
+        }
+        if ($node.Contains('exclusiveMaximum') -and [LdoJsonSchema]::Order($value, $node['exclusiveMaximum']) -in @(0, 1)) {
+            $broken.Add("$shown is not less than $([LdoJsonSchema]::Shown($node['exclusiveMaximum']))")
+        }
+        if ($node.Contains('multipleOf') -and -not [LdoJsonSchemaChecker]::Multiple($value, $node['multipleOf'])) {
+            $broken.Add("$shown is not a multiple of $($node['multipleOf'])")
+        }
+        $found = [System.Collections.Generic.List[LdoJsonSchemaProblem]]::new()
+        foreach ($message in $broken) {
+            $found.Add([LdoJsonSchemaChecker]::Problem($path, 'schema-range', $message + [LdoJsonSchema]::About($node), $false, 'error'))
+        }
+        return $found.ToArray()
+    }
+
+    static [bool] Multiple([object]$value, [object]$divisor) {
+        $exact = [LdoJsonSchema]::Exact($value)
+        if ($exact -isnot [System.Numerics.BigInteger]) { return $false }
+        return [System.Numerics.BigInteger]::Remainder($exact, [System.Numerics.BigInteger]$divisor).IsZero
+    }
+
+    # Maps and lists ------------------------------------------------------------------------------
+
+    [void] Map([System.Collections.IDictionary]$node, [System.Collections.IDictionary]$value, [object[]]$path, [System.Collections.Generic.List[LdoJsonSchemaProblem]]$found) {
+        $properties = [LdoJsonSchemaChecker]::Keyed($node, 'properties')
+        if ($node.Contains('required')) {
+            foreach ($name in $node['required']) {
+                if (-not $value.Contains($name)) {
+                    $property = $null
+                    if ($properties.Contains($name)) { $property = $properties[$name] }
+                    $found.Add([LdoJsonSchemaChecker]::Missing($name, $property, $path))
+                }
+            }
+        }
+        foreach ($name in @($properties.get_Keys())) {
+            if ($value.Contains($name)) { $found.AddRange($this.Problems($properties[$name], $value[$name], [LdoJsonSchema]::Extended($path, [string]$name))) }
+        }
+        foreach ($key in @($value.get_Keys())) {
+            $found.AddRange($this.OtherKey($node, [string]$key, $value[$key], $path))
+        }
+        $found.AddRange([LdoJsonSchemaChecker]::Size($node, $value.get_Count(), 'key', 'Properties', $path))
+    }
+
+    # A keyword's map of schemas, or an empty one.
+    static [System.Collections.IDictionary] Keyed([System.Collections.IDictionary]$node, [string]$keyword) {
+        if ($node.Contains($keyword)) { return $node[$keyword] }
+        return [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
+    }
+
+    # What a key beyond those properties names breaks: of the patternProperties it matches, or
+    # else of additionalProperties.
+    [LdoJsonSchemaProblem[]] OtherKey([System.Collections.IDictionary]$node, [string]$key, [object]$item, [object[]]$path) {
+        $properties = [LdoJsonSchemaChecker]::Keyed($node, 'properties')
+        $patterns = [LdoJsonSchemaChecker]::Keyed($node, 'patternProperties')
+        $found = [System.Collections.Generic.List[LdoJsonSchemaProblem]]::new()
+        $matched = $false
+        foreach ($pattern in @($patterns.get_Keys())) {
+            if ($this.Schema.Search($pattern, $key)) {
+                $matched = $true
+                $found.AddRange($this.Problems($patterns[$pattern], $item, [LdoJsonSchema]::Extended($path, $key)))
+            }
+        }
+        if ($properties.Contains($key) -or $matched -or -not $node.Contains('additionalProperties')) { return $found.ToArray() }
+        $additional = $node['additionalProperties']
+        if ($additional -is [bool] -and -not $additional) {
+            return [LdoJsonSchemaProblem[]]@([LdoJsonSchemaChecker]::UnknownKey($key, [string[]]@($properties.get_Keys()), [string[]]@($patterns.get_Keys()), $path))
+        }
+        return $this.Problems($additional, $item, [LdoJsonSchema]::Extended($path, $key))
+    }
+
+    [void] List([System.Collections.IDictionary]$node, [System.Collections.IList]$value, [object[]]$path, [System.Collections.Generic.List[LdoJsonSchemaProblem]]$found) {
+        $found.AddRange([LdoJsonSchemaChecker]::Size($node, $value.Count, 'item', 'Items', $path))
+        if ($node.Contains('uniqueItems') -and $node['uniqueItems'] -is [bool] -and $node['uniqueItems']) {
+            $found.AddRange([LdoJsonSchemaChecker]::Repeats($value, $path))
+        }
+        if ($node.Contains('items')) {
+            for ($i = 0; $i -lt $value.Count; $i++) {
+                $found.AddRange($this.Problems($node['items'], $value[$i], [LdoJsonSchema]::Extended($path, $i)))
+            }
+        }
+    }
+
+    # Forms ---------------------------------------------------------------------------------------
+
+    [void] Forms([System.Collections.IDictionary]$node, [object]$value, [object[]]$path, [System.Collections.Generic.List[LdoJsonSchemaProblem]]$found) {
+        if ($node.Contains('allOf')) {
+            foreach ($form in $node['allOf']) { $found.AddRange($this.Problems($form, $value, $path)) }
+        }
+        if ($node.Contains('anyOf')) { $found.AddRange($this.AnyOf($node, $value, $path)) }
+        if ($node.Contains('oneOf')) { $found.AddRange($this.OneOf($node, $value, $path)) }
+        if ($node.Contains('not') -and [LdoJsonSchemaChecker]::Passes($this.Problems($node['not'], $value, $path))) {
+            $found.Add([LdoJsonSchemaChecker]::Problem($path, 'schema-not', 'matches a form it must not' + [LdoJsonSchema]::About($node), $false, 'error'))
+        }
+        if ($node.Contains('if')) {
+            $branch = 'else'
+            if ([LdoJsonSchemaChecker]::Passes($this.Problems($node['if'], $value, $path))) { $branch = 'then' }
+            if ($node.Contains($branch)) { $found.AddRange($this.Problems($node[$branch], $value, $path)) }
+        }
+    }
+
+    [object[]] Results([object[]]$forms, [object]$value, [object[]]$path) {
+        $results = [object[]]::new($forms.Count)
+        for ($i = 0; $i -lt $forms.Count; $i++) { $results[$i] = $this.Problems($forms[$i], $value, $path) }
+        return $results
+    }
+
+    [LdoJsonSchemaProblem[]] AnyOf([System.Collections.IDictionary]$node, [object]$value, [object[]]$path) {
+        $forms = [object[]]$node['anyOf']
+        $results = $this.Results($forms, $value, $path)
+        foreach ($result in $results) {
+            if ([LdoJsonSchemaChecker]::Passes($result)) { return [LdoJsonSchemaProblem[]]@() }
+        }
+        return $this.Failed($node, $forms, $results, $value, $path, 'schema-any-of')
+    }
+
+    [LdoJsonSchemaProblem[]] OneOf([System.Collections.IDictionary]$node, [object]$value, [object[]]$path) {
+        $forms = [object[]]$node['oneOf']
+        $results = $this.Results($forms, $value, $path)
+        $passing = [System.Collections.Generic.List[string]]::new()
+        for ($i = 0; $i -lt $results.Count; $i++) {
+            if ([LdoJsonSchemaChecker]::Passes($results[$i])) { $passing.Add([string]($i + 1)) }
+        }
+        if ($passing.Count -eq 1) { return [LdoJsonSchemaProblem[]]@() }
+        if ($passing.Count -eq 0) { return $this.Failed($node, $forms, $results, $value, $path, 'schema-one-of') }
+        $message = "matches forms $([LdoJsonSchema]::Choices($passing.ToArray(), 'and')) of those it may take, where it must match only one"
+        return [LdoJsonSchemaProblem[]]@([LdoJsonSchemaChecker]::Problem($path, 'schema-one-of', $message + [LdoJsonSchema]::About($node), $false, 'error'))
+    }
+
+    # What to say of a value that takes none of the forms it may: which keys it needs, when that
+    # is all the forms say, else what is wrong with the form fitting it best.
+    [LdoJsonSchemaProblem[]] Failed([System.Collections.IDictionary]$node, [object[]]$forms, [object[]]$results, [object]$value, [object[]]$path, [string]$rule) {
+        $needs = [LdoJsonSchemaChecker]::Needs($forms)
+        if ($needs.Count -gt 0) {
+            $message = "needs one of $([LdoJsonSchema]::Choices($needs, 'or'))"
+            return [LdoJsonSchemaProblem[]]@([LdoJsonSchemaChecker]::Problem($path, $rule, $message + [LdoJsonSchema]::About($node), $true, 'error'))
+        }
+        $best = -1
+        $fewest = 0
+        $names = [System.Collections.Generic.List[string]]::new()
+        for ($i = 0; $i -lt $forms.Count; $i++) {
+            $types = $this.TypeOf($forms[$i])
+            $fits = $null -eq $types
+            if (-not $fits) {
+                foreach ($name in $types) {
+                    if ([LdoJsonSchema]::Admits($name, $value)) { $fits = $true }
+                    if (-not $names.Contains($name)) { $names.Add($name) }
+                }
+            }
+            $errors = [LdoJsonSchemaChecker]::Errors($results[$i])
+            if ($fits -and ($best -lt 0 -or $errors -lt $fewest)) {
+                $best = $i
+                $fewest = $errors
+            }
+        }
+        if ($best -lt 0 -and $names.Count -eq 0) {
+            # Every form is false: nothing is allowed.
+            return [LdoJsonSchemaProblem[]]@([LdoJsonSchemaChecker]::NotAllowed($path))
+        }
+        if ($best -lt 0) { return [LdoJsonSchemaProblem[]]@([LdoJsonSchemaChecker]::WrongType($node, $names.ToArray(), $value, $path)) }
+        return $results[$best]
+    }
+
+    # The types a form allows, following a $ref to them; null for any.
+    [string[]] TypeOf([object]$form) {
+        if ($form -is [bool] -and -not $form) { return [string[]]@() }
+        $seen = [System.Collections.Generic.HashSet[object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+        while ($form -is [System.Collections.IDictionary] -and -not $form.Contains('type') -and $form.Contains('$ref') -and $seen.Add($form)) {
+            $form = $this.Schema.Resolve($form['$ref'])
+        }
+        if ($form -isnot [System.Collections.IDictionary] -or -not $form.Contains('type')) { return $null }
+        return [LdoJsonSchemaChecker]::Names($form['type'])
+    }
+
+    # When every form only names keys that are required, each form's keys; else none.
+    static [string[]] Needs([object[]]$forms) {
+        $needs = [System.Collections.Generic.List[string]]::new()
+        foreach ($form in $forms) {
+            if ($form -isnot [System.Collections.IDictionary] -or -not $form.Contains('required') -or $form['required'].Count -eq 0) { return [string[]]@() }
+            foreach ($keyword in @($form.get_Keys())) {
+                if (@('required', 'description', 'title', '$comment') -cnotcontains $keyword) { return [string[]]@() }
+            }
+            $needs.Add([LdoJsonSchema]::Choices([string[]]@($form['required']), 'and'))
+        }
+        return $needs.ToArray()
+    }
+
+    static [bool] Passes([LdoJsonSchemaProblem[]]$problems) {
+        return [LdoJsonSchemaChecker]::Errors($problems) -eq 0
+    }
+
+    static [int] Errors([LdoJsonSchemaProblem[]]$problems) {
+        $count = 0
+        foreach ($problem in $problems) { if ($problem.Severity -ceq 'error') { $count++ } }
+        return $count
+    }
+
+    # Problems ------------------------------------------------------------------------------------
+
+    static [LdoJsonSchemaProblem] Problem([object[]]$path, [string]$rule, [string]$message, [bool]$key, [string]$severity) {
+        return [LdoJsonSchemaProblem]::new($path, $key, $severity, $rule, "$([LdoJsonSchema]::Subject($path)): $message")
+    }
+
+    static [LdoJsonSchemaProblem] NotAllowed([object[]]$path) {
+        return [LdoJsonSchemaChecker]::Problem($path, 'schema-not-allowed', 'not allowed here', $true, 'error')
+    }
+
+    static [LdoJsonSchemaProblem] WrongType([System.Collections.IDictionary]$node, [string[]]$names, [object]$value, [object[]]$path) {
+        $words = [System.Collections.Generic.List[string]]::new()
+        foreach ($name in $names) { $words.Add([LdoJsonSchema]::TypeWords[[array]::IndexOf([LdoJsonSchema]::TypeNames, $name)]) }
+        $message = "should be $([LdoJsonSchema]::Choices($words.ToArray(), 'or')), but is $([LdoJsonSchema]::What($value))"
+        return [LdoJsonSchemaChecker]::Problem($path, 'schema-type', $message + [LdoJsonSchema]::About($node), $false, 'error')
+    }
+
+    static [LdoJsonSchemaProblem] NotOneOf([System.Collections.IDictionary]$node, [object]$value, [object[]]$path) {
+        $choices = [object[]]$node['enum']
+        if ($choices.Count -eq 0) { return [LdoJsonSchemaChecker]::NotAllowed($path) }
+        $message = ''
+        if ($choices.Count -eq 1) {
+            $message = "should be $([LdoJsonSchema]::Shown($choices[0])), but is $([LdoJsonSchema]::What($value))"
+        }
+        else {
+            $shown = [System.Collections.Generic.List[string]]::new()
+            foreach ($choice in $choices) { $shown.Add([LdoJsonSchema]::Shown($choice)) }
+            $message = "$([LdoJsonSchema]::Shown($value)) is not one of $([LdoJsonSchema]::Choices($shown.ToArray(), 'or'))"
+        }
+        if ($value -is [string]) {
+            $texts = [System.Collections.Generic.List[string]]::new()
+            foreach ($choice in $choices) { if ($choice -is [string]) { $texts.Add($choice) } }
+            $close = [LdoJsonSchema]::Close($value, $texts.ToArray())
+            if ($null -ne $close) { $message += ": did you mean $([LdoJsonSchema]::Shown($close))?" }
+        }
+        return [LdoJsonSchemaChecker]::Problem($path, 'schema-enum', $message + [LdoJsonSchema]::About($node), $false, 'error')
+    }
+
+    static [LdoJsonSchemaProblem] Missing([string]$name, [object]$property, [object[]]$path) {
+        return [LdoJsonSchemaChecker]::Problem($path, 'schema-required', "has no $name, which it needs$([LdoJsonSchema]::About($property))", $true, 'error')
+    }
+
+    static [LdoJsonSchemaProblem] UnknownKey([string]$key, [string[]]$names, [string[]]$patterns, [object[]]$path) {
+        $close = [LdoJsonSchema]::Close($key, $names)
+        $told = ' (no keys are allowed here)'
+        if ($null -ne $close) { $told = ": did you mean ${close}?" }
+        elseif ($names.Count -eq 1) { $told = " (the only key here is $($names[0]))" }
+        elseif ($names.Count -gt 0) { $told = " (the keys here are $([LdoJsonSchema]::Choices($names, 'and')))" }
+        elseif ($patterns.Count -gt 0) { $told = " (a key here must match $([LdoJsonSchema]::Choices($patterns, 'or')))" }
+        return [LdoJsonSchemaChecker]::Problem([LdoJsonSchema]::Extended($path, $key), 'schema-unknown-key', 'not a key here' + $told, $true, 'error')
+    }
+
+    # What a map's keys or a list's items break of minProperties and maxProperties, or minItems
+    # and maxItems.
+    static [LdoJsonSchemaProblem[]] Size([System.Collections.IDictionary]$node, [int]$size, [string]$noun, [string]$keyword, [object[]]$path) {
+        if ($node.Contains("min$keyword") -and $size -lt $node["min$keyword"]) {
+            $message = 'is empty'
+            if ($size -gt 0) { $message = "has $([LdoJsonSchema]::Counted($size, $noun)), fewer than the $($node["min$keyword"]) it needs" }
+            return [LdoJsonSchemaProblem[]]@([LdoJsonSchemaChecker]::Problem($path, 'schema-count', $message + [LdoJsonSchema]::About($node), $true, 'error'))
+        }
+        if ($node.Contains("max$keyword") -and $size -gt $node["max$keyword"]) {
+            $message = "has $([LdoJsonSchema]::Counted($size, $noun)), more than the $($node["max$keyword"]) it may have"
+            return [LdoJsonSchemaProblem[]]@([LdoJsonSchemaChecker]::Problem($path, 'schema-count', $message + [LdoJsonSchema]::About($node), $true, 'error'))
+        }
+        return [LdoJsonSchemaProblem[]]@()
+    }
+
+    static [LdoJsonSchemaProblem[]] Repeats([System.Collections.IList]$items, [object[]]$path) {
+        $found = [System.Collections.Generic.List[LdoJsonSchemaProblem]]::new()
+        for ($i = 0; $i -lt $items.Count; $i++) {
+            for ($before = 0; $before -lt $i; $before++) {
+                if ([LdoJsonSchema]::Same($items[$i], $items[$before])) {
+                    $message = "the same as item $before before it, where each item must differ"
+                    $found.Add([LdoJsonSchemaChecker]::Problem([LdoJsonSchema]::Extended($path, $i), 'schema-unique', $message, $false, 'error'))
+                    break
+                }
+            }
+        }
+        return $found.ToArray()
     }
 }
 
@@ -1475,6 +2457,12 @@ function Test-LdoJson {
         and say nothing), keys that differ only in case (ConvertFrom-Json refuses them), and
         a byte order mark (Python's json and Go's encoding/json refuse it).
 
+        With -SchemaPath, each document of valid JSON is checked against a JSON Schema too, and
+        each problem placed at the key or value at fault: a key the schema does not have
+        (naming the key meant, when one is close), a value it does not allow, a key it needs.
+        What the schema marks deprecated is a warning. See Read-LdoJsonSchema for what a schema
+        may use.
+
         The twin of the ldo CLI's ldo json check: both meet the same shared cases.
 
     .PARAMETER Path
@@ -1482,6 +2470,9 @@ function Test-LdoJson {
 
     .PARAMETER Content
         JSON text to check.
+
+    .PARAMETER SchemaPath
+        A JSON Schema file to check each document against as well.
 
     .PARAMETER Quiet
         Return $true when there is no error (and, with -Strict, no warning), instead of the
@@ -1496,6 +2487,9 @@ function Test-LdoJson {
     .EXAMPLE
         if (-not (Test-LdoJson -Path ./rule.json -Quiet -Strict)) { throw 'rule.json needs attention' }
 
+    .EXAMPLE
+        Test-LdoJson -Path ./rules -SchemaPath ./rule.schema.json | Format-Table
+
     .OUTPUTS
         System.Management.Automation.PSCustomObject, or System.Boolean with -Quiet
     #>
@@ -1505,11 +2499,16 @@ function Test-LdoJson {
         [Parameter(Mandatory, ParameterSetName = 'Path', Position = 0, ValueFromPipelineByPropertyName)]
         [Alias('FullName')][ValidateNotNullOrEmpty()][string[]]$Path,
         [Parameter(Mandatory, ParameterSetName = 'Content')][AllowEmptyString()][string]$Content,
+        [ValidateNotNullOrEmpty()][string]$SchemaPath,
         [switch]$Quiet,
         [switch]$Strict
     )
 
-    begin { $found = [System.Collections.Generic.List[object]]::new() }
+    begin {
+        $found = [System.Collections.Generic.List[object]]::new()
+        $schema = $null
+        if ($SchemaPath) { $schema = Read-LdoJsonSchema -Path $SchemaPath }
+    }
     process {
         $sources = if ($PSCmdlet.ParameterSetName -eq 'Content') {
             [pscustomobject]@{ Label = 'content'; Text = $Content }
@@ -1518,7 +2517,7 @@ function Test-LdoJson {
             foreach ($file in (Get-LdoJsonFileList -Path $Path)) { [pscustomobject]@{ Label = $file; Text = (Read-LdoJsonFile -Path $file) } }
         }
         foreach ($source in $sources) {
-            foreach ($note in [LdoJsonText]::Check($source.Text)) {
+            foreach ($note in [LdoJsonText]::Check($source.Text, $schema)) {
                 $found.Add([pscustomobject]@{
                         File = $source.Label
                         Line = $note.Line
@@ -1534,6 +2533,87 @@ function Test-LdoJson {
         if (-not $Quiet) { return $found.ToArray() }
         $failing = @($found | Where-Object { $_.Severity -ceq 'error' -or ($Strict -and $_.Severity -ceq 'warning') })
         return $failing.Count -eq 0
+    }
+}
+
+function Read-LdoJsonSchema {
+    <#
+    .SYNOPSIS
+        Reads a JSON Schema, to check documents against, refusing one it cannot check.
+
+    .DESCRIPTION
+        Reads the schema with nothing installed, and checks once what it uses. It reads draft
+        7's keywords, and those later drafts share with it: type, enum, const, required,
+        properties, patternProperties, additionalProperties, items, minItems, maxItems,
+        uniqueItems, minLength, maxLength, pattern, minimum, maximum, exclusiveMinimum,
+        exclusiveMaximum, multipleOf (a whole number), minProperties, maxProperties, allOf,
+        anyOf, oneOf, not, if, then, else, $ref to $defs or definitions in the same file, and
+        deprecated (a warning). A pattern is read as JSON Schema writes them (ECMA 262's): \d
+        is 0 to 9 only, and $ is the end of the text.
+
+        A schema using what it cannot check is refused, naming the keyword and where it is,
+        rather than half checked: a $ref to another file or a URL (nothing is fetched: copy what
+        it names into $defs), unevaluatedProperties, prefixItems, contains and
+        dependentRequired. Annotations (title, default, format) are passed over.
+
+        The schema's Check method gives a problem for everything a value breaks of it: its
+        Path (keys and item numbers), whether it belongs at the value's Key, and its Severity,
+        Rule and Message. Test-LdoYaml and Test-LdoJson take -SchemaPath, and place each
+        problem at its line and column.
+
+        The twin of the ldo CLI's core.json_schema: both meet the same shared cases.
+
+    .PARAMETER Path
+        The schema's file.
+
+    .PARAMETER Content
+        The schema as JSON text.
+
+    .PARAMETER Name
+        What to call the schema given as -Content in messages.
+
+    .EXAMPLE
+        $schema = Read-LdoJsonSchema -Path ./rule.schema.json
+        $schema.Check((ConvertFrom-LdoJson -Path ./rule.json)) | Format-Table Rule, Message
+
+    .OUTPUTS
+        LdoJsonSchema
+    #>
+    [CmdletBinding(DefaultParameterSetName = 'Path')]
+    [OutputType([object])]
+    param(
+        [Parameter(Mandatory, ParameterSetName = 'Path', Position = 0)][ValidateNotNullOrEmpty()][string]$Path,
+        [Parameter(Mandatory, ParameterSetName = 'Content')][AllowEmptyString()][string]$Content,
+        [Parameter(ParameterSetName = 'Content')][ValidateNotNullOrEmpty()][string]$Name = 'content'
+    )
+
+    $label = $Name
+    $text = $Content
+    if ($PSCmdlet.ParameterSetName -eq 'Path') {
+        $label = $Path
+        $text = Read-LdoJsonFile -Path $Path
+    }
+    $parsed = $null
+    try {
+        $parsed = [LdoJsonText]::Parse($text, $false)
+    }
+    catch {
+        $cause = [LdoJsonText]::Cause($_.Exception)
+        if ($cause -isnot [LdoJsonError]) { throw }
+        throw [LdoJsonSchemaError]::new("cannot read the schema ${label}: $($cause.Message)", '')
+    }
+    if ($parsed.Documents.Count -ne 1) {
+        throw [LdoJsonSchemaError]::new("cannot read the schema ${label}: it holds more than one document", '')
+    }
+    try {
+        return [LdoJsonSchema]::new($parsed.Documents[0], $label)
+    }
+    catch {
+        $cause = [LdoJsonText]::Cause($_.Exception)
+        if ($cause -isnot [LdoJsonSchemaError]) { throw }
+        $message = $cause.Message
+        if ($cause.Hint) { $message += " ($($cause.Hint))" }
+        throw [LdoJsonSchemaError]::new($message, $cause.Hint)
     }
 }
 

@@ -169,7 +169,7 @@ class LdoYamlWriter {
     static [System.Collections.Generic.List[object]] Entries([object]$value) {
         if ($value -is [System.Collections.IDictionary]) {
             $entries = [System.Collections.Generic.List[object]]::new()
-            foreach ($key in $value.Keys) { $entries.Add([object[]]@($key, $value[$key])) }
+            foreach ($key in $value.get_Keys()) { $entries.Add([object[]]@($key, $value[$key])) }
             return $entries
         }
         if ($value -is [System.Management.Automation.PSCustomObject]) {
@@ -428,12 +428,62 @@ class LdoYamlPlain {
     }
 }
 
+class LdoYamlPlaces {
+    # Where each key and value in a scanned stream was written, as a line and column: for a
+    # value inside an alias, where the anchor's node wrote it, and for a key a << merged in,
+    # where the map it came from wrote it. Maps and Lists are by the map or list itself.
+    [object[]]$Documents
+    [int[]]$Roots
+    [System.Collections.Generic.Dictionary[object, object]]$Maps
+    [System.Collections.Generic.Dictionary[object, int[]]]$Lists
+    [object]$Reader
+
+    LdoYamlPlaces([object[]]$documents, [int[]]$roots, [System.Collections.Generic.Dictionary[object, object]]$maps, [System.Collections.Generic.Dictionary[object, int[]]]$lists, [object]$reader) {
+        $this.Documents = $documents
+        $this.Roots = $roots
+        $this.Maps = $maps
+        $this.Lists = $lists
+        $this.Reader = $reader
+    }
+
+    # Where the value a path names in a document starts, or with key where its key is (an
+    # item's place for a list), as line and column. A value left empty is placed at its key.
+    [int[]] At([int]$document, [object[]]$path, [bool]$key) {
+        $found = $this.Roots[$document]
+        $container = $this.Documents[$document]
+        for ($i = 0; $i -lt $path.Count; $i++) {
+            $last = $i -eq $path.Count - 1
+            $found = $this.Offset($container, $path[$i], $key -and $last, $found)
+            if (-not $last) {
+                if ($container -is [System.Collections.IDictionary]) { $container = $container[[string]$path[$i]] } else { $container = $container[[int]$path[$i]] }
+            }
+        }
+        return $this.Reader.Place($found)
+    }
+
+    [int] Offset([object]$container, [object]$step, [bool]$key, [int]$near) {
+        if ($container -is [System.Collections.IDictionary]) {
+            $written = $null
+            $pair = $null
+            if (-not $this.Maps.TryGetValue($container, [ref]$written) -or -not $written.TryGetValue([string]$step, [ref]$pair)) { return $near }
+            if ($key -or $pair[1] -lt 0) { return $pair[0] }
+            return $pair[1]
+        }
+        $starts = $null
+        if ($step -is [int] -and $this.Lists.TryGetValue($container, [ref]$starts) -and $step -lt $starts.Count) { return $starts[$step] }
+        return $near
+    }
+}
+
 class LdoYamlScan {
     # What reading a stream found, up to its first error: the warnings, every plain key and
-    # value with no tag, in order, and the error, if there was one.
+    # value with no tag, in order, and the error, if there was one; and with no error, the
+    # documents and where each of their keys and values was written.
     [LdoYamlNote[]]$Notes = @()
     [LdoYamlPlain[]]$Plains = @()
     [LdoYamlError]$Error
+    [object[]]$Documents = @()
+    [LdoYamlPlaces]$Places
 }
 
 class LdoYamlScalar {
@@ -483,19 +533,23 @@ class LdoYamlFlow {
 }
 
 class LdoYamlEntries {
-    # A map as it is read: its entries in order, and the << merges among them.
+    # A map as it is read: its entries in order, the << merges among them, and where each key
+    # and value was written (ValueAts is -1 for a key with no value).
     [object]$Reader
     [System.Collections.Generic.List[string]]$Keys = [System.Collections.Generic.List[string]]::new()
     [System.Collections.Generic.List[bool]]$Merges = [System.Collections.Generic.List[bool]]::new()
     [System.Collections.Generic.List[object]]$Values = [System.Collections.Generic.List[object]]::new()
+    [System.Collections.Generic.List[int]]$KeyAts = [System.Collections.Generic.List[int]]::new()
+    [System.Collections.Generic.List[int]]$ValueAts = [System.Collections.Generic.List[int]]::new()
     [System.Collections.Generic.Dictionary[string, int]]$First = [System.Collections.Generic.Dictionary[string, int]]::new([System.StringComparer]::Ordinal)
 
     LdoYamlEntries([object]$reader) {
         $this.Reader = $reader
     }
 
-    # Add a key (written at $at), warning when it was given before. Only a plain << merges.
-    [void] Add([string]$key, [bool]$plain, [object]$value, [int]$at) {
+    # Add a key (written at $at, its value at $valueAt, or -1 when it has none), warning when it
+    # was given before. Only a plain << merges.
+    [void] Add([string]$key, [bool]$plain, [object]$value, [int]$at, [int]$valueAt) {
         if ($this.First.ContainsKey($key)) {
             $this.Reader.Duplicate($key, $this.First[$key], $at)
         }
@@ -505,6 +559,8 @@ class LdoYamlEntries {
         $merge = $plain -and [string]::Equals($key, '<<')
         $this.Keys.Add($key)
         $this.Merges.Add($merge)
+        $this.KeyAts.Add($at)
+        $this.ValueAts.Add($valueAt)
         if ($merge) { $this.Values.Add($this.Reader.Merged($value, $at)) } else { $this.Values.Add($value) }
     }
 
@@ -516,17 +572,27 @@ class LdoYamlEntries {
             if (-not $this.Merges[$i]) { [void]$own.Add($this.Keys[$i]) }
         }
         $mapping = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
+        $places = [System.Collections.Generic.Dictionary[string, int[]]]::new([System.StringComparer]::Ordinal)
         for ($i = 0; $i -lt $this.Keys.Count; $i++) {
             if (-not $this.Merges[$i]) {
                 $mapping[[string]$this.Keys[$i]] = $this.Values[$i]
+                $places[[string]$this.Keys[$i]] = [int[]]@($this.KeyAts[$i], $this.ValueAts[$i])
                 continue
             }
             foreach ($source in [object[]]$this.Values[$i]) {
-                foreach ($key in [string[]]@($source.Keys)) {
-                    if (-not $own.Contains($key) -and -not $mapping.Contains($key)) { $mapping[$key] = $source[$key] }
+                $written = $this.Reader.MapPlaces($source)
+                # get_Keys: .Keys on a map holding a key named Keys gives that key's value.
+                foreach ($key in [string[]]@($source.get_Keys())) {
+                    if (-not $own.Contains($key) -and -not $mapping.Contains($key)) {
+                        $mapping[$key] = $source[$key]
+                        $place = [int[]]@($this.KeyAts[$i], -1)
+                        if ($written.ContainsKey($key)) { $place = $written[$key] }
+                        $places[$key] = $place
+                    }
                 }
             }
         }
+        $this.Reader.PlacedMap($mapping, $places)
         return $mapping
     }
 }
@@ -629,6 +695,13 @@ class LdoYamlReader {
     [LdoYamlError]$Failure
     # Each plain key and value with no tag, by where it starts, when checking (Scan): text|key.
     [System.Collections.Generic.Dictionary[int, object[]]]$Plains
+    # Where each map's keys and values, each list's items and each document start, by the map
+    # or list itself, when checking: the offsets each holds are its entries' own.
+    [System.Collections.Generic.Dictionary[object, object]]$Maps = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+    [System.Collections.Generic.Dictionary[object, int[]]]$Lists = [System.Collections.Generic.Dictionary[object, int[]]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+    [System.Collections.Generic.List[int]]$Roots = [System.Collections.Generic.List[int]]::new()
+    # Where the node the last Value or Below read starts, or -1 when it was empty.
+    [int]$NodeStart = -1
 
     # Text written first|second, split at its last |, as the tables above hold two things each.
     static [string[]] Pair([string]$text) {
@@ -678,8 +751,10 @@ class LdoYamlReader {
             return $scan
         }
         $reader.Plains = [System.Collections.Generic.Dictionary[int, object[]]]::new()
+        $documents = $null
         try {
-            if ($reader.Read().Count -eq 0) { $scan.Error = [LdoYamlReader]::NoDocument() }
+            $documents = $reader.Read()
+            if ($documents.Count -eq 0) { $scan.Error = [LdoYamlReader]::NoDocument() }
         }
         catch {
             $cause = [LdoYamlReader]::Cause($_.Exception)
@@ -697,6 +772,10 @@ class LdoYamlReader {
             $found.Add([LdoYamlPlain]::new([string]$plain[0], $place[0], $place[1], [bool]$plain[1]))
         }
         $scan.Plains = $found.ToArray()
+        if ($null -eq $scan.Error) {
+            $scan.Documents = $documents
+            $scan.Places = $reader.Places($documents)
+        }
         return $scan
     }
 
@@ -879,17 +958,21 @@ class LdoYamlReader {
     [object] Document() {
         $this.Anchors = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::Ordinal)
         $value = $null
+        $first = $this.Pos
         if ($this.Directives() -or [string]::Equals($this.Marker(), '---')) {
             if (-not [string]::Equals($this.Marker(), '---')) {
                 throw $this.Fail('not-yaml', 'not YAML: directives with no --- after them')
             }
+            $first = $this.Pos  # the ---, unless a value follows it
             $this.Pos += 3
             $value = $this.Value(-1, $true, $false)
+            if ($this.NodeStart -ge 0) { $first = $this.NodeStart }
         }
         else {
             $value = $this.ReadNode(-1, $true, $false, $null)
         }
         if ($null -ne $this.Failure) { throw $this.Failure }
+        $this.Roots.Add($first)
         if ($this.NextContent($false) -and -not [string]::Equals($this.Marker(), '---')) {
             if (-not [string]::Equals($this.Marker(), '...')) {
                 throw $this.Fail('not-yaml', 'not YAML: more after the document has ended', $this.Pos,
@@ -940,22 +1023,34 @@ class LdoYamlReader {
     # below if they are indented more than parent; null if neither.
     [object] Value([int]$parent, [bool]$compact, [bool]$inMap) {
         if ($this.LineEnds()) { return $this.Below($parent, $inMap, $null) }
-        return $this.ReadNode($parent, $compact, $inMap, $null)
+        $first = $this.Pos
+        $value = $this.ReadNode($parent, $compact, $inMap, $null)
+        $this.NodeStart = $first  # after reading, as the nodes inside set it too
+        return $value
     }
 
     # The node on the lines below, if indented more than parent. A key's value may also be a
     # list at the key's own indent (inMap), as YAML allows. Held is an anchor or tag written
     # alone on the line before, for this node.
     [object] Below([int]$parent, [bool]$inMap, [object]$held) {
+        $first = -1
+        $value = $null
         if (-not $this.NextContent($false) -or $this.Marker()) {
-            return $this.Finish($held, [LdoYamlScalar]::new('', $true, $this.Pos))
+            $value = $this.Finish($held, [LdoYamlScalar]::new('', $true, $this.Pos))
         }
-        $column = $this.Column($this.Pos)
-        if ($column -gt $parent) { return $this.ReadNode($parent, $true, $false, $held) }
-        if ($column -eq $parent -and $inMap -and $this.AtDash()) {
-            return $this.Finish($held, $this.BlockSequence($column, $true))
+        elseif ($this.Column($this.Pos) -gt $parent) {
+            $first = $this.Pos
+            $value = $this.ReadNode($parent, $true, $false, $held)
         }
-        return $this.Finish($held, [LdoYamlScalar]::new('', $true, $this.Pos))
+        elseif ($this.Column($this.Pos) -eq $parent -and $inMap -and $this.AtDash()) {
+            $first = $this.Pos
+            $value = $this.Finish($held, $this.BlockSequence($this.Column($this.Pos), $true))
+        }
+        else {
+            $value = $this.Finish($held, [LdoYamlScalar]::new('', $true, $this.Pos))
+        }
+        $this.NodeStart = $first
+        return $value
     }
 
     # The node whose first character is here. Compact lets a map or list start on this line, as
@@ -1033,14 +1128,14 @@ class LdoYamlReader {
                 if ($this.ExplicitKeyHere()) {
                     $entry = $this.ExplicitEntry($indent)
                     if ($null -ne $this.Failure) { return $null }
-                    $entries.Add($entry[0], $entry[1], $entry[2], $at)
+                    $entries.Add($entry[0], $entry[1], $entry[2], $at, $this.NodeStart)
                 }
                 else {
                     $this.RefuseNonKey()
                     $key = $this.BlockKey()
                     $value = $this.Value($indent, $false, $true)
                     if ($null -ne $this.Failure) { return $null }
-                    $entries.Add($key[0], $key[1], $value, $at)
+                    $entries.Add($key[0], $key[1], $value, $at, $this.NodeStart)
                 }
                 if (-not $this.NextAt($indent)) { break }
             }
@@ -1091,6 +1186,7 @@ class LdoYamlReader {
         $question = $this.Pos
         $this.Pos += 1
         $key = $this.ExplicitKey($indent, $question)
+        $this.NodeStart = -1  # until a value is read
         if (-not $this.NextContent($false) -or $this.Marker() -or $this.Column($this.Pos) -ne $indent) {
             return @($key[0], $key[1], $null)
         }
@@ -1141,11 +1237,14 @@ class LdoYamlReader {
     [object[]] BlockSequence([int]$indent, [bool]$inMap) {
         try {
             $items = [System.Collections.Generic.List[object]]::new()
+            $itemAts = [System.Collections.Generic.List[int]]::new()
             $this.Enter()
             while ($true) {
-                $this.Pos += 1  # the dash
+                $dash = $this.Pos
+                $this.Pos += 1
                 $items.Add($this.Value($indent, $true, $false))
                 if ($null -ne $this.Failure) { return $null }
+                if ($this.NodeStart -lt 0) { $itemAts.Add($dash) } else { $itemAts.Add($this.NodeStart) }
                 if (-not $this.NextAt($indent)) { break }
                 if (-not $this.AtDash()) {
                     if ($inMap) { break }
@@ -1153,7 +1252,9 @@ class LdoYamlReader {
                 }
             }
             $this.Depth--
-            return $items.ToArray()
+            $array = $items.ToArray()
+            $this.PlacedList($array, $itemAts.ToArray())
+            return $array
         }
         catch {
             $this.Keep($_.Exception)
@@ -1295,7 +1396,7 @@ class LdoYamlReader {
         $deepest = 0
         # Not an if used as a value, which would unroll a list of one list.
         [object[]]$children = $value
-        if ($isMap) { $children = [object[]]@($value.Values) }
+        if ($isMap) { $children = [object[]]@($value.get_Values()) }
         foreach ($child in $children) {
             $inner = $this.Measure($child)
             $size += $inner[0]
@@ -1678,6 +1779,7 @@ class LdoYamlReader {
 
     [object[]] FlowSequence([int]$start) {
         $items = [System.Collections.Generic.List[object]]::new()
+        $itemAts = [System.Collections.Generic.List[int]]::new()
         while ($this.FlowMore($start, ']')) {
             $at = $this.Pos
             $node = $this.FlowNode($start, ']')
@@ -1685,22 +1787,33 @@ class LdoYamlReader {
             if ($this.FlowColon($node, $start, ']')) {
                 $key = $this.FlowKey($node, $at)
                 $this.Pos += 1
-                $pair = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
-                $pair[$key] = $this.FlowValue($start, ']')
+                $value = $this.FlowValue($start, ']')
                 if ($null -ne $this.Failure) { return $null }
-                $items.Add($pair)
+                $items.Add($this.Pair($key, $value, $at))
             }
             elseif ($node.Explicit) {
-                $pair = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
-                $pair[$this.FlowKey($node, $at)] = $null
-                $items.Add($pair)
+                $this.NodeStart = -1
+                $items.Add($this.Pair($this.FlowKey($node, $at), $null, $at))
             }
             else {
                 $items.Add($node.Value)
             }
+            $itemAts.Add($at)
             $this.FlowSeparator($start, ']')
         }
-        return $items.ToArray()
+        $array = $items.ToArray()
+        $this.PlacedList($array, $itemAts.ToArray())
+        return $array
+    }
+
+    # A single key and value in a flow list, [a: 1]: a map of its own.
+    [System.Collections.Specialized.OrderedDictionary] Pair([string]$key, [object]$value, [int]$at) {
+        $pair = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
+        $pair[$key] = $value
+        $places = [System.Collections.Generic.Dictionary[string, int[]]]::new([System.StringComparer]::Ordinal)
+        $places[$key] = [int[]]@($at, $this.NodeStart)
+        $this.PlacedMap($pair, $places)
+        return $pair
     }
 
     [System.Collections.Specialized.OrderedDictionary] FlowMapping([int]$start) {
@@ -1711,12 +1824,13 @@ class LdoYamlReader {
             if ($null -ne $this.Failure) { return $null }
             $key = $this.FlowKey($node, $at)
             $value = $null
+            $this.NodeStart = -1
             if ($this.FlowColon($node, $start, '}')) {
                 $this.Pos += 1
                 $value = $this.FlowValue($start, '}')
                 if ($null -ne $this.Failure) { return $null }
             }
-            $entries.Add($key, $node.Plain, $value, $at)
+            $entries.Add($key, $node.Plain, $value, $at, $this.NodeStart)
             $this.FlowSeparator($start, '}')
         }
         return $entries.Build()
@@ -1765,8 +1879,14 @@ class LdoYamlReader {
 
     [object] FlowValue([int]$start, [string]$close) {
         $this.FlowSpace($start, $close)
-        if (($this.Padded[$this.Pos] -ceq [char]',') -or ($this.Padded[$this.Pos] -ceq $close[0])) { return $null }
-        return $this.FlowNode($start, $close).Value
+        if (($this.Padded[$this.Pos] -ceq [char]',') -or ($this.Padded[$this.Pos] -ceq $close[0])) {
+            $this.NodeStart = -1
+            return $null
+        }
+        $at = $this.Pos
+        $value = $this.FlowNode($start, $close).Value
+        $this.NodeStart = $at
+        return $value
     }
 
     [LdoYamlFlow] FlowNode([int]$start, [string]$close) {
@@ -1875,6 +1995,28 @@ class LdoYamlReader {
         $index = [Array]::BinarySearch($this.Starts, $at)
         if ($index -ge 0) { return $index }
         return (-bnot $index) - 1
+    }
+
+    # Keep where each of a map's keys and values was written, when checking.
+    [void] PlacedMap([System.Collections.Specialized.OrderedDictionary]$mapping, [System.Collections.Generic.Dictionary[string, int[]]]$places) {
+        if ($null -ne $this.Plains) { $this.Maps[$mapping] = $places }
+    }
+
+    # Keep where each of a list's items starts, when checking.
+    [void] PlacedList([object[]]$items, [int[]]$itemAts) {
+        if ($null -ne $this.Plains) { $this.Lists[$items] = $itemAts }
+    }
+
+    # Where a map's keys and values were written, as kept.
+    [System.Collections.Generic.Dictionary[string, int[]]] MapPlaces([object]$mapping) {
+        $found = $null
+        if ($this.Maps.TryGetValue($mapping, [ref]$found)) { return $found }
+        return [System.Collections.Generic.Dictionary[string, int[]]]::new([System.StringComparer]::Ordinal)
+    }
+
+    # Where each key and value in the documents, as read, was written.
+    [LdoYamlPlaces] Places([object[]]$documents) {
+        return [LdoYamlPlaces]::new($documents, $this.Roots.ToArray(), $this.Maps, $this.Lists, $this)
     }
 
     # An offset as a line and column, from 1, the column in characters (a pair of surrogates is
@@ -2067,6 +2209,13 @@ class LdoYamlCheck {
     # What is wrong with the text as YAML, in order: what stops it being read (an error, the
     # first only), and warnings where readers read it differently.
     static [LdoYamlNote[]] Check([string]$text) {
+        return [LdoYamlCheck]::Check($text, $null)
+    }
+
+    # The same, and with a schema (the Json module's LdoJsonSchema, from Read-LdoJsonSchema),
+    # what each document breaks of it, each problem placed at the key or value at fault. A text
+    # that cannot be read is not checked against it.
+    static [LdoYamlNote[]] Check([string]$text, [object]$schema) {
         $scan = [LdoYamlReader]::Scan($text)
         $notes = [System.Collections.Generic.List[LdoYamlNote]]::new()
         foreach ($note in $scan.Notes) { $notes.Add($note) }
@@ -2075,6 +2224,14 @@ class LdoYamlCheck {
             if ($null -ne $note) { $notes.Add($note) }
         }
         if ($null -ne $scan.Error) { $notes.Add([LdoYamlCheck]::ErrorNote($scan.Error)) }
+        if ($null -ne $schema -and $null -ne $scan.Places) {
+            for ($i = 0; $i -lt $scan.Documents.Count; $i++) {
+                foreach ($problem in $schema.Check($scan.Documents[$i])) {
+                    $at = $scan.Places.At($i, $problem.Path, $problem.Key)
+                    $notes.Add([LdoYamlNote]::new($at[0], $at[1], $problem.Severity, $problem.Rule, $problem.Message))
+                }
+            }
+        }
         # By place, and where two share one, in the order found (the reader's notes first), as
         # Python's sort keeps them: Array.Sort is not stable, so the order found is in each key.
         $keys = [System.ValueTuple[int, int, int][]]::new($notes.Count)
@@ -2477,6 +2634,12 @@ function Test-LdoYaml {
         reads 1_000 as 1000. A key given twice is kept once. Quoting a value keeps it text
         everywhere.
 
+        With -SchemaPath, each document is checked against a JSON Schema too, and each problem
+        placed at the key or value at fault: a key the schema does not have (naming the key
+        meant, when one is close), a value it does not allow, a key it needs. What the schema
+        marks deprecated is a warning. Values are checked as YAML 1.2 reads them, as an editor's
+        YAML extension does. See Read-LdoJsonSchema for what a schema may use.
+
         The twin of the ldo CLI's ldo yaml check: both meet the same shared cases.
 
     .PARAMETER Path
@@ -2484,6 +2647,9 @@ function Test-LdoYaml {
 
     .PARAMETER Content
         YAML text to check.
+
+    .PARAMETER SchemaPath
+        A JSON Schema file to check each document against as well.
 
     .PARAMETER Quiet
         Return $true when there is no error (and, with -Strict, no warning), instead of the
@@ -2498,6 +2664,9 @@ function Test-LdoYaml {
     .EXAMPLE
         if (-not (Test-LdoYaml -Path ./rules -Quiet -Strict)) { throw 'a rule would not deploy as written' }
 
+    .EXAMPLE
+        Test-LdoYaml -Path ./custom-detections -SchemaPath ./custom-detection.schema.json | Format-Table
+
     .OUTPUTS
         System.Management.Automation.PSCustomObject, or System.Boolean with -Quiet
     #>
@@ -2507,11 +2676,16 @@ function Test-LdoYaml {
         [Parameter(Mandatory, ParameterSetName = 'Path', Position = 0, ValueFromPipelineByPropertyName)]
         [Alias('FullName')][ValidateNotNullOrEmpty()][string[]]$Path,
         [Parameter(Mandatory, ParameterSetName = 'Content')][AllowEmptyString()][string]$Content,
+        [ValidateNotNullOrEmpty()][string]$SchemaPath,
         [switch]$Quiet,
         [switch]$Strict
     )
 
-    begin { $found = [System.Collections.Generic.List[object]]::new() }
+    begin {
+        $found = [System.Collections.Generic.List[object]]::new()
+        $schema = $null
+        if ($SchemaPath) { $schema = Read-LdoJsonSchema -Path $SchemaPath }
+    }
     process {
         $sources = if ($PSCmdlet.ParameterSetName -eq 'Content') {
             [pscustomobject]@{ Label = 'content'; Text = $Content }
@@ -2520,7 +2694,7 @@ function Test-LdoYaml {
             foreach ($file in (Get-LdoYamlFileList -Path $Path)) { [pscustomobject]@{ Label = $file; Text = (Read-LdoYamlFile -Path $file) } }
         }
         foreach ($source in $sources) {
-            foreach ($note in [LdoYamlCheck]::Check($source.Text)) {
+            foreach ($note in [LdoYamlCheck]::Check($source.Text, $schema)) {
                 $found.Add([pscustomobject]@{
                         File = $source.Label
                         Line = $note.Line
