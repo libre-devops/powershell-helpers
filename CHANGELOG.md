@@ -2,6 +2,47 @@
 
 All notable changes to LibreDevOpsHelpers are recorded here.
 
+## Unreleased
+
+### Added
+- `Invoke-LdoJsonPatch`, the twin of the ldo CLI's `core.json_patch`: a JSON Patch (RFC 6902)
+  applied to a document, in order and all or nothing, so a patch can insert into a list, move and
+  copy values, and `test` a value before changing anything. A change that cannot be made throws,
+  naming it by its number, and the document given is never changed. Both meet
+  `tests/shared/json-patch.json`.
+- `Test-LdoLogicAppExpression`, the twin of the ldo CLI's `logicapps.expressions`: what Azure
+  would refuse of the Workflow Definition Language expressions a string value holds, offline. One
+  it cannot read is an `expression-syntax` error naming the character, a function the language
+  does not have an `expression-unknown-function` error naming the one meant, and a deprecated
+  function an `expression-deprecated` warning. Both meet `tests/shared/wdl-expressions.json`.
+- `Test-LdoLogicAppDefinition -Schema` (and `Assert-LdoLogicAppDefinition -Schema`) checks a
+  definition against Logic Apps' own schema, corrected for what the runtime takes, offline: the
+  ldo CLI's file, under Microsoft's MIT licence, which `Get-LdoLogicAppSchema` gives the path of.
+  Each problem is placed at its line and column in the file as written, Terraform tokens and all,
+  as `ldo logicapp check --schema` places it, and a value a token has yet to fill in is passed
+  over.
+- `Get-LdoJsonPlace`, the twin of the ldo CLI's `core.json_text.Places`: the line and column of
+  each key and value of JSON text, by its path.
+
+### Changed
+- JSON Schema checks (`Read-LdoJsonSchema`, and `-SchemaPath` on `Test-LdoJson` and
+  `Test-LdoYaml`) choose the form a value fits by its fixed keys, such as a `type` naming the
+  kind of thing: a misspelt `type: Htpp` says it is not one of the types the forms allow, with
+  the one meant, rather than what the first form wants. Text an `enum` lists in several cases
+  (`None` and `none`) is named once. `additionalItems` beside an `items` that is not a list is
+  passed over, as it has no effect, and a refused keyword is named where it is written, even when
+  a `$ref` led there. Forms are checked only as far as they are needed, which keeps large schemas
+  quick.
+- `Test-LdoLogicAppDefinition` reads every expression in a definition's triggers, actions (however
+  nested) and outputs, so one Azure would refuse to save fails the check, as it does in
+  `ldo logicapp check`. Its findings carry `Line` and `Column`, empty for a finding about the file
+  as a whole, and `Assert-LdoLogicAppDefinition` names them.
+
+### Fixed
+- `Test-LdoLogicAppDefinition` and `Get-LdoLogicAppParameterStatus` wrote errors under strict
+  mode for a definition with an empty `parameters`, `triggers` or `actions` block, the shape a
+  designer export often has.
+
 ## 3.1.0
 
 ### Added

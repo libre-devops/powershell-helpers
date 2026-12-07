@@ -102,12 +102,17 @@ two agree exactly: both test suites run the same cases (`tests/shared`).
 - `Merge-LdoJson` lays documents over each other: a deep merge by default, or an RFC 7396 merge
   patch with `-Patch`; `-Lists` chooses how lists combine, and `-Strict` refuses a key nothing
   before had (a typo in an overlay)
+- `Invoke-LdoJsonPatch` applies a JSON Patch (RFC 6902): changes in order, all or nothing, that
+  can insert into a list, move and copy values, and `test` that a value is what it expects first
+- `Get-LdoJsonPlace` finds the line and column of each key and value of JSON text by its path, so
+  a check on part of a file can say where in the file it found something
 - `Read-LdoJsonSchema` reads a JSON Schema (draft 7, and what later drafts share with it) with
   nothing installed, refusing one that uses what it cannot check, such as a `$ref` to a URL,
   rather than half checking it. Its `Check` method says what a document breaks of it
 
 `-Repair` (logging each fix with its line and column) and `-Expand` (JSON held in a string, such
-as a Logic App definition) work on all of them.
+as a Logic App definition) work on all of them but `Invoke-LdoJsonPatch`, which patches JSON as
+it is, and `Get-LdoJsonPlace`, which places it as written.
 
 ```powershell
 # Each environment's settings, the base with its overlay laid over it.
@@ -263,12 +268,24 @@ native `Workflow` dispatch action's target is checked at PUT time (`NestedWorkfl
 - Shape: `ConvertFrom-LdoLogicAppExport` unwraps the designer code view, an ARM resource GET or a
   bare definition, keeping values and declarations separate so the round-trip trap cannot bite
 - Offline gate: `Get-LdoLogicAppParameterStatus`, `Test-LdoLogicAppDefinition`,
-  `Assert-LdoLogicAppDefinition`
+  `Assert-LdoLogicAppDefinition`, `Test-LdoLogicAppExpression`, and Logic Apps' own schema
+  through `Get-LdoLogicAppSchema`
 - Provider verdict, nothing deployed: `Test-LdoLogicAppDeployment`
 - Round trip: `Export-LdoLogicAppDefinition`, `Compare-LdoLogicAppDefinition`
 - Lifting between estates: `Add-LdoLogicAppParameterDefault`, `Update-LdoLogicAppReference`
 - Estate reads: `Get-LdoLogicAppConnection`, `Get-LdoLogicAppConnectionReference`,
   `Get-LdoLogicAppDeployOrder`
+
+`Test-LdoLogicAppDefinition` reads every expression in the triggers, actions (however nested) and
+outputs, as Azure does when it saves a workflow: one it cannot read, or a call to a function the
+language does not have (naming the one meant), is an error placed at its line and column, and a
+deprecated function is a warning. `Test-LdoLogicAppExpression` checks a single value the same way.
+With `-Schema` the definition is checked against Logic Apps' own schema too, corrected for what the
+runtime takes (Microsoft's of 2018 refuses much it runs, and misses the actions inside loops and
+conditions): a misspelt action type, a retry policy with no such type, an HTTP call with no
+method. The corrected schema is the ldo CLI's file, under Microsoft's MIT licence, and
+`Get-LdoLogicAppSchema` gives its path for `Test-LdoJson -SchemaPath` or an editor. The ldo CLI's
+`logicapp check` gives the same findings at the same places.
 
 `Get-LdoLogicAppConnectionReference` answers the question a definition can be audited on alone:
 which `$connections` keys does it USE, and does each resolve against what was wired? A definition
@@ -278,6 +295,12 @@ and nothing checks it, so a mismatch saves, deploys, and only fails when the wor
 ```powershell
 # Fail the build naming every parameter that will not have a value at deploy time.
 Get-ChildItem ./templates/*.json.tftpl | Assert-LdoLogicAppDefinition
+
+# What Azure and its schema would refuse, and where.
+Test-LdoLogicAppDefinition -Path ./dist/router.json -Schema -Detailed | Format-Table Line, Column, Rule, Message
+
+# One value: concatt() is not a function the workflow definition language has: did you mean concat()?
+Test-LdoLogicAppExpression "@{concatt('SIR-', triggerBody()?['id'])}"
 
 # Every definition in an estate that reaches for a connection key nobody wired.
 Get-ChildItem ./dist/*.json | Get-LdoLogicAppConnectionReference | Where-Object { $_.Wired -eq $false }

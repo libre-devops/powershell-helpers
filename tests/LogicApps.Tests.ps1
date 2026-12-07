@@ -1,3 +1,20 @@
+BeforeDiscovery {
+    Import-Module (Join-Path $PSScriptRoot '..' 'LibreDevOpsHelpers' 'LibreDevOpsHelpers.psd1') -Force
+
+    # The shared cases (tests/shared, copied from ldo-cli's tests/fakes/shared): the contract
+    # this module and the ldo CLI both meet. Read with ConvertFrom-LdoJson, which keeps keys in
+    # order, as the cases need. The cases write a blanked template token as the ldo CLI blanks
+    # one, TFTPL_TOKEN; this module blanks one as LDO_TOKEN.
+    $file = Join-Path $PSScriptRoot 'shared' 'wdl-expressions.json'
+    $script:expressionCases = @(foreach ($case in (ConvertFrom-LdoJson -Path $file).cases) {
+            @{
+                Name = $case.name
+                Value = $case.value.Replace('TFTPL_TOKEN', 'LDO_TOKEN')
+                Expected = @($case.problems | ForEach-Object { "$($_[0])|$($_[1])|$($_[2])" })
+            }
+        })
+}
+
 BeforeAll {
     $manifest = Join-Path $PSScriptRoot '..' 'LibreDevOpsHelpers' 'LibreDevOpsHelpers.psd1'
     Import-Module $manifest -Force
@@ -97,6 +114,113 @@ BeforeAll {
 }
 '@
 
+    # Wrong twice over by Logic Apps' own schema: a misspelt action type, and a retry policy the
+    # language has no such value for, in an HTTP call with neither method nor uri. Each shape.
+    $script:SchemaCodeView = @'
+{
+  "definition": {
+    "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+    "contentVersion": "1.0.0.0",
+    "triggers": { "manual": { "type": "Request", "kind": "Http" } },
+    "actions": {
+      "Call": {
+        "type": "Htpp",
+        "inputs": {}
+      },
+      "Fetch": {
+        "type": "Http",
+        "inputs": {
+          "retryPolicy": { "type": "never" }
+        }
+      }
+    }
+  },
+  "parameters": {}
+}
+'@
+
+    $script:SchemaBare = @'
+{
+  "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+  "contentVersion": "1.0.0.0",
+  "triggers": { "manual": { "type": "Request", "kind": "Http" } },
+  "actions": {
+    "Call": { "type": "Htpp", "inputs": {} },
+    "Fetch": { "type": "Http", "inputs": { "retryPolicy": { "type": "never" } } }
+  }
+}
+'@
+
+    $script:SchemaArm = @'
+{
+  "name": "logic-arm",
+  "properties": {
+    "definition": {
+      "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+      "contentVersion": "1.0.0.0",
+      "triggers": { "manual": { "type": "Request", "kind": "Http" } },
+      "actions": {
+        "Call": { "type": "Htpp", "inputs": {} },
+        "Fetch": { "type": "Http", "inputs": { "retryPolicy": { "type": "never" } } }
+      }
+    },
+    "parameters": {}
+  }
+}
+'@
+
+    # Expressions Azure would refuse, in every place one can be: an action, the actions inside a
+    # loop, an else, a switch's case and default, a condition's expression and the outputs. A
+    # description and metadata are notes, and the template's tokens are values.
+    $script:ExpressionCodeView = @'
+{
+  "definition": {
+    "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+    "contentVersion": "1.0.0.0",
+    "triggers": { "manual": { "type": "Request", "kind": "Http" } },
+    "actions": {
+      "Note": {
+        "type": "Compose",
+        "inputs": "@concat('a', )",
+        "description": "@notes are not read(",
+        "metadata": { "x": "@nor is this(" },
+        "runAfter": {}
+      },
+      "Loop": {
+        "type": "Foreach",
+        "foreach": "@triggerBody()?['items']",
+        "actions": { "Inner": { "type": "Compose", "inputs": "@concatt(item())" } },
+        "runAfter": {}
+      },
+      "When": {
+        "type": "If",
+        "expression": { "and": [ { "equals": [ "@decodeBase64('aGk=')", "hi" ] } ] },
+        "actions": {},
+        "else": { "actions": { "No": { "type": "Compose", "inputs": { "odd.key": [ "@frobnicate()" ] } } } },
+        "runAfter": {}
+      },
+      "Pick": {
+        "type": "Switch",
+        "expression": "@triggerBody()?['kind']",
+        "cases": { "One": { "case": "1", "actions": { "A1": { "type": "Compose", "inputs": "Hi @{sbustring('b', 1)}" } } } },
+        "default": { "actions": { "D1": { "type": "Compose", "inputs": "@{concat(${prefix}, ${a} ${b})}" } } },
+        "runAfter": {}
+      }
+    },
+    "outputs": { "result": { "type": "String", "value": "@body" } }
+  },
+  "parameters": {}
+}
+'@
+
+    # The line and column (each from 1) of the first $Needle in $Text at or after $After.
+    function Get-TextPlace {
+        param([string]$Text, [string]$Needle, [int]$After = 0)
+        $at = $Text.IndexOf($Needle, $After, [System.StringComparison]::Ordinal)
+        $before = $Text.Substring(0, $at)
+        return @(($before.Split("`n").Count), ($at - $before.LastIndexOf("`n")))
+    }
+
     function New-TestFile {
         param([string]$Content, [string]$Name = 'workflow.json')
         $path = Join-Path ([System.IO.Path]::GetTempPath()) "ldo-logicapps-$([guid]::NewGuid())"
@@ -114,13 +238,15 @@ Describe 'LogicApps module surface' {
         'Test-LdoLogicAppDeployment', 'Export-LdoLogicAppDefinition',
         'Add-LdoLogicAppParameterDefault', 'Update-LdoLogicAppReference',
         'Get-LdoLogicAppConnection', 'Get-LdoLogicAppDeployOrder',
-        'Compare-LdoLogicAppDefinition'
+        'Compare-LdoLogicAppDefinition', 'Get-LdoLogicAppSchema', 'Test-LdoLogicAppExpression'
     ) {
         Get-Command $_ -ErrorAction SilentlyContinue | Should -Not -BeNullOrEmpty
     }
 
     It 'does not export internal helpers' -ForEach @(
-        'Test-LdoLogicAppMember', 'Resolve-LdoLogicAppDocument', 'ConvertTo-LdoLogicAppTokenSafeJson'
+        'Test-LdoLogicAppMember', 'Resolve-LdoLogicAppDocument', 'ConvertTo-LdoLogicAppTokenSafeJson',
+        'Test-LdoLogicAppTokenAt', 'Get-LdoLogicAppSchemaProblem', 'Read-LdoLogicAppDefinition',
+        'Get-LdoLogicAppPlace', 'Get-LdoLogicAppExpressionProblem'
     ) {
         Get-Command $_ -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
     }
@@ -190,6 +316,23 @@ Describe 'ConvertFrom-LdoLogicAppExport' {
         $expression = $script:BareDefinition -replace '"inputs": "x"', '"inputs": "@{triggerBody()?[''id'']}"'
         $result = ConvertFrom-LdoLogicAppExport -Json $expression
         $result.Definition.actions.Compose.inputs | Should -Be "@{triggerBody()?['id']}"
+    }
+
+    It 'blanks each token in place with -SameLength, so every line and column is the file''s' {
+        InModuleScope LibreDevOpsHelpers.LogicApps {
+            # A pair of surrogates is one character, as columns count them; $${ is left as written.
+            $text = '{"a": "x${var.' + [char]::ConvertFromUtf32(0x1F600) + '}y", "b": ${n},' + "`n" + ' "c": "$${kept}"}'
+            ConvertTo-LdoLogicAppTokenSafeJson -Json $text -SameLength |
+                Should -BeExactly ('{"a": "x________y", "b": "__",' + "`n" + ' "c": "$${kept}"}')
+        }
+    }
+
+    It 'keeps the line breaks inside a token with -SameLength' {
+        InModuleScope LibreDevOpsHelpers.LogicApps {
+            $text = '{"i": "${join(",' + "`n" + '", x)}"}'
+            ConvertTo-LdoLogicAppTokenSafeJson -Json $text -SameLength |
+                Should -BeExactly ('{"i": "_________' + "`n" + '______"}')
+        }
     }
 
     It 'throws a clear error on content that is not JSON' {
@@ -305,6 +448,102 @@ Describe 'Test-LdoLogicAppDefinition' {
         $result = Get-Item $file | Test-LdoLogicAppDefinition -ConnectionName 'servicenow'
         $result | Should -BeTrue
     }
+
+    Context 'expressions' {
+        It 'places each expression Azure would refuse, however nested, as the ldo CLI does' {
+            $findings = @(Test-LdoLogicAppDefinition -Json $script:ExpressionCodeView -Detailed | Where-Object Rule -Like 'expression-*')
+            # The ldo CLI's logicapp check gives these, place for place (it lists errors first).
+            @($findings | ForEach-Object { "$($_.Line):$($_.Column) $($_.Severity) $($_.Rule) $($_.Message)" }) | Should -Be @(
+                "9:19 Error expression-syntax actions.Note.inputs: cannot read @concat('a', ): a value is needed, not `")`" (character 14)"
+                '17:62 Error expression-unknown-function actions.Loop.actions.Inner.inputs: concatt() is not a function the workflow definition language has: did you mean concat()?'
+                '22:48 Warning expression-deprecated actions.When.expression.and[0].equals[0]: decodeBase64() is deprecated: use base64ToString() instead'
+                '24:84 Error expression-unknown-function actions.When.else.actions.No.inputs["odd.key"][0]: frobnicate() is not a function the workflow definition language has'
+                '30:92 Error expression-unknown-function actions.Pick.cases.One.actions.A1.inputs: sbustring() is not a function the workflow definition language has: did you mean substring()?'
+                '35:57 Error expression-syntax outputs.result.value: cannot read @body: body is not a value: a function is called with brackets, body(...) (character 2)'
+            )
+            Test-LdoLogicAppDefinition -Json $script:ExpressionCodeView | Should -BeFalse
+        }
+
+        It 'places them in a bare definition too' {
+            $bare = (ConvertFrom-LdoJson -Content $script:ExpressionCodeView.Replace('${', 'x{'))['definition'] | ConvertTo-Json -Depth 20
+            $findings = @(Test-LdoLogicAppDefinition -Json $bare -Detailed | Where-Object Rule -Like 'expression-*')
+            $findings[0].Shape | Should -Be 'BareDefinition'
+            @($findings[0].Line, $findings[0].Column) | Should -Be (Get-TextPlace $bare "`"@concat('a', )`"")
+        }
+
+        It 'passes a definition whose expressions Azure would take' {
+            Test-LdoLogicAppDefinition -Json $script:CodeView -ConnectionName 'servicenow' | Should -BeTrue
+            @(Test-LdoLogicAppDefinition -Json $script:CodeView -ConnectionName 'servicenow' -Detailed) | Should -BeNullOrEmpty
+        }
+
+        It 'throws through Assert-LdoLogicAppDefinition, naming where' {
+            { Assert-LdoLogicAppDefinition -Json $script:ExpressionCodeView } |
+                Should -Throw '*expression-syntax: line 9, column 19: actions.Note.inputs: cannot read*'
+        }
+    }
+
+    Context 'against Logic Apps'' own schema, with -Schema' {
+        It 'places each problem where it is in a code view export, as the ldo CLI does' {
+            $findings = @(Test-LdoLogicAppDefinition -Json $script:SchemaCodeView -Schema -Detailed |
+                    Where-Object Rule -Like 'schema-*')
+            # The ldo CLI's logicapp check --schema gives these, place for place.
+            $placed = @($findings | ForEach-Object { "$($_.Line):$($_.Column) $($_.Rule)" })
+            $placed | Should -Be @('8:17 schema-one-of', '14:36 schema-enum', '13:9 schema-required', '13:9 schema-required')
+            $findings[0].Message | Should -BeLike 'actions.Call.type: Htpp is not one of *: did you mean Http?'
+            $findings[1].Message | Should -BeLike 'actions.Fetch.inputs.retryPolicy.type: never is not one of "None", Fixed or Exponential*'
+            $findings[2].Message | Should -Be 'actions.Fetch.inputs: has no method, which it needs'
+            $findings.Severity | Should -Not -Contain 'Warning'
+        }
+
+        It 'places each problem in a <Shape> too' -ForEach @(
+            @{ Shape = 'BareDefinition'; Fixture = 'SchemaBare' }
+            @{ Shape = 'ArmResource'; Fixture = 'SchemaArm' }
+        ) {
+            $text = Get-Variable -Scope Script -Name $Fixture -ValueOnly
+            $findings = @(Test-LdoLogicAppDefinition -Json $text -Schema -Detailed | Where-Object Rule -Like 'schema-*')
+            $findings[0].Shape | Should -Be $Shape
+            $fetch = $text.IndexOf('"Fetch"')
+            @($findings[0].Line, $findings[0].Column) | Should -Be (Get-TextPlace $text '"Htpp"')
+            @($findings[1].Line, $findings[1].Column) | Should -Be (Get-TextPlace $text '"never"')
+            @($findings[2].Line, $findings[2].Column) | Should -Be (Get-TextPlace $text '"inputs"' $fetch)
+        }
+
+        It 'passes over a value a template has yet to fill in' {
+            $text = '{"$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#", ' +
+            '"contentVersion": "1.0.0.0", "actions": {"Fetch": {"type": "Http", ' +
+            '"inputs": {"method": "GET", "uri": "${uri}", "retryPolicy": {"type": "${retry_type}"}}}, ' +
+            '"${name}": {"type": "Htpp"}, "Other": {"type": "Htpp"}}}'
+            $findings = @(Test-LdoLogicAppDefinition -Json $text -Schema -Detailed | Where-Object Rule -Like 'schema-*')
+            $findings.Count | Should -Be 1
+            $findings[0].Message | Should -BeLike 'actions.Other.type: *'
+            @($findings[0].Line, $findings[0].Column) | Should -Be (Get-TextPlace $text '"Htpp"' $text.IndexOf('"Other"'))
+        }
+
+        It 'still finds, without placing, what is wrong when a token spans lines in a string' {
+            $text = '{"actions": {"Call": {"type": "Htpp", "inputs": "${join(",' + "`n" + '", x)}"}}}'
+            $findings = @(Test-LdoLogicAppDefinition -Json $text -Schema -Detailed | Where-Object Rule -Like 'schema-*')
+            $findings.Rule | Should -Contain 'schema-one-of'
+            $findings | ForEach-Object { $_.Line | Should -BeNullOrEmpty; $_.Column | Should -BeNullOrEmpty }
+        }
+
+        It 'finds nothing wrong with a sound definition' {
+            Test-LdoLogicAppDefinition -Json $script:CodeView -ConnectionName 'servicenow' -Schema | Should -BeTrue
+        }
+
+        It 'checks nothing against it, and places nothing, without -Schema' {
+            $findings = @(Test-LdoLogicAppDefinition -Json $script:SchemaCodeView -Detailed)
+            $findings | Where-Object Rule -Like 'schema-*' | Should -BeNullOrEmpty
+            Test-LdoLogicAppDefinition -Json $script:SchemaCodeView | Should -BeTrue
+            $missing = @(Test-LdoLogicAppDefinition -Json $script:CodeViewMissingValue -Detailed)
+            $missing | ForEach-Object { $_.Line | Should -BeNullOrEmpty }
+        }
+
+        It 'checks every definition piped in' {
+            $files = @((New-TestFile -Content $script:SchemaCodeView -Name 'one.json'), (New-TestFile -Content $script:SchemaBare -Name 'two.json'))
+            $findings = @(Get-Item $files | Test-LdoLogicAppDefinition -Schema -Detailed | Where-Object Rule -EQ 'schema-one-of')
+            $findings.Workflow | Should -Be @('one', 'two')
+        }
+    }
 }
 
 Describe 'Assert-LdoLogicAppDefinition' {
@@ -321,6 +560,73 @@ Describe 'Assert-LdoLogicAppDefinition' {
         { Assert-LdoLogicAppDefinition -Json $script:CodeView } | Should -Not -Throw
         { Assert-LdoLogicAppDefinition -Json $script:CodeView -TreatWarningsAsErrors } |
             Should -Throw '*ConnectionsDeclaredButUnwired*'
+    }
+
+    It 'throws with -Schema for what the schema refuses, naming where it is' {
+        { Assert-LdoLogicAppDefinition -Json $script:SchemaCodeView } | Should -Not -Throw
+        { Assert-LdoLogicAppDefinition -Json $script:SchemaCodeView -Schema } |
+            Should -Throw '*4 finding(s)*schema-one-of: line 8, column 17: actions.Call.type: Htpp*'
+    }
+}
+
+Describe 'Test-LdoLogicAppExpression' {
+    It '<Name>' -ForEach $expressionCases {
+        $found = @(Test-LdoLogicAppExpression -Value $Value | ForEach-Object { "$($_.Severity)|$($_.Rule)|$($_.Message)" })
+        $found | Should -Be $Expected
+    }
+
+    It 'takes values from the pipeline, naming the value of each finding' {
+        $found = @('plain', "@concatt('a')", '@decodeBase64(1)' | Test-LdoLogicAppExpression)
+        $found.Value | Should -Be @("@concatt('a')", '@decodeBase64(1)')
+        $found.Severity | Should -Be @('error', 'warning')
+    }
+
+    It 'returns true or false with -Quiet, and counts a warning with -Strict' {
+        Test-LdoLogicAppExpression -Value "@concat('a')" -Quiet | Should -BeTrue
+        Test-LdoLogicAppExpression -Value "@concatt('a')" -Quiet | Should -BeFalse
+        Test-LdoLogicAppExpression -Value '@decodeBase64(1)' -Quiet | Should -BeTrue
+        Test-LdoLogicAppExpression -Value '@decodeBase64(1)' -Quiet -Strict | Should -BeFalse
+        Test-LdoLogicAppExpression -Value '' -Quiet | Should -BeTrue
+    }
+
+    It 'counts characters as the ldo CLI does, a pair of surrogates as one' {
+        $face = [char]::ConvertFromUtf32(0x1F600)
+        $found = @(Test-LdoLogicAppExpression -Value "@concat('$face', $face)")
+        $found.Message | Should -BeExactly "cannot read @concat('$face', $face): `"$face`" is not part of the language (character 14)"
+
+        $parts = (0..13 | ForEach-Object { "'$face part $_'" }) -join ', '
+        $found = @(Test-LdoLogicAppExpression -Value "@concat($parts, , 'end')")
+        $found.Message | Should -BeExactly "cannot read ...'$face part 11', '$face part 12', '$face part 13', , 'end'): a value is needed, not `",`" (character 181)"
+    }
+}
+
+Describe 'Get-LdoLogicAppSchema' {
+    It 'gives the path of the schema the module ships' {
+        $path = Get-LdoLogicAppSchema
+        Split-Path -Leaf $path | Should -Be 'workflow-definition.schema.json'
+        Test-Path -LiteralPath $path -PathType Leaf | Should -BeTrue
+    }
+
+    It 'is the ldo CLI''s file, unchanged' {
+        # The ldo CLI makes it from Microsoft's (scripts/wdl_corrections.py, just wdl). When that
+        # changes, copy src/libre_devops_helpers/microsoft/logicapps/workflow-definition.schema.json
+        # from ldo-cli again and record its SHA-256 here. A checkout's line endings are not counted.
+        $text = [System.IO.File]::ReadAllText((Get-LdoLogicAppSchema)).Replace("`r`n", "`n")
+        $hash = [System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes($text))
+        [System.Convert]::ToHexString($hash).ToLowerInvariant() |
+            Should -Be '94a16c1ad2f4ced60d38604b6c5bfb52a93fa76dbc54e03c8ac8e23958493f30'
+    }
+
+    It 'carries Microsoft''s notice in full' {
+        $comment = (ConvertFrom-LdoJson -Path (Get-LdoLogicAppSchema))['$comment']
+        $comment | Should -BeLike '*under the MIT licence*MIT License*Copyright (c) * Microsoft Corporation*Permission is hereby granted*'
+    }
+
+    It 'checks a bare definition with Test-LdoJson' {
+        $file = New-TestFile -Content $script:SchemaBare
+        $found = @(Test-LdoJson -Path $file -SchemaPath (Get-LdoLogicAppSchema))
+        $found.Rule | Should -Contain 'schema-one-of'
+        $found.Rule | Should -Contain 'schema-enum'
     }
 }
 

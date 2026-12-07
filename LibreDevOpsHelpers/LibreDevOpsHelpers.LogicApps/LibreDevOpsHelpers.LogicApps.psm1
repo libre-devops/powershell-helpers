@@ -22,6 +22,654 @@ Set-StrictMode -Version Latest
 #     that ordering from the definitions themselves.
 
 # -------------------------------------------------------------------------------------------------
+# Workflow Definition Language expressions
+# -------------------------------------------------------------------------------------------------
+#
+# The twin of the ldo CLI's microsoft.logicapps.expressions, held to the same cases
+# (tests/shared/wdl-expressions.json). A string value in a definition is an expression when it
+# starts with @ (@@ writes a literal @), and holds one anywhere as @{...} (@@{ writes a literal
+# @{). Azure refuses to save a workflow holding an expression it cannot read, or one calling a
+# function the language does not have; Problems finds both offline, and a function Microsoft has
+# deprecated.
+#
+# An expression is calls, text in single quotes ('' is a quote), numbers, true, false and null,
+# then any indexing: body('Read')?['id'], item().name. The functions are those of Microsoft's
+# reference, read in any case, as the engine reads them. A Terraform template's unrendered
+# ${...}, blanked to LDO_TOKEN (ConvertTo-LdoLogicAppTokenSafeJson), is taken as a value: what it
+# renders to cannot be known. Positions count characters as Python does, a pair of surrogates as
+# one, so a message names the same character as the ldo CLI's.
+
+class LdoLogicAppExpressionError : System.FormatException {
+    # An expression that cannot be read: why, and where, counting from 1 in its text; 0 when the
+    # fault is the whole of it.
+    [string]$Reason
+    [int]$Position
+
+    LdoLogicAppExpressionError([string]$reason, [int]$position) : base($reason) {
+        $this.Reason = $reason
+        $this.Position = $position
+    }
+}
+
+class LdoLogicAppLiteral {
+    # Text, a number, true, false or null, as written in the expression.
+    [object]$Value
+
+    LdoLogicAppLiteral([object]$value) {
+        $this.Value = $value
+    }
+}
+
+class LdoLogicAppCall {
+    # A function call, such as body('Read').
+    [string]$Name
+    [object[]]$Arguments
+
+    LdoLogicAppCall([string]$name, [object[]]$arguments) {
+        $this.Name = $name
+        $this.Arguments = $arguments
+    }
+}
+
+class LdoLogicAppIndex {
+    # base['key'] or base.key; with ? (Safe), null rather than an error when there is no such key.
+    [object]$Base
+    [object]$Key
+    [bool]$Safe
+
+    LdoLogicAppIndex([object]$base, [object]$key, [bool]$safe) {
+        $this.Base = $base
+        $this.Key = $key
+        $this.Safe = $safe
+    }
+}
+
+class LdoLogicAppProblem {
+    # What Azure would make of an expression: an error it refuses, or a warning.
+    [string]$Severity
+    [string]$Rule
+    [string]$Message
+
+    LdoLogicAppProblem([string]$severity, [string]$rule, [string]$message) {
+        $this.Severity = $severity
+        $this.Rule = $rule
+        $this.Message = $message
+    }
+}
+
+class LdoLogicAppSegment {
+    # A part of a string value: an expression, or literal text.
+    [bool]$IsExpression
+    [string]$Text
+
+    LdoLogicAppSegment([bool]$isExpression, [string]$text) {
+        $this.IsExpression = $isExpression
+        $this.Text = $text
+    }
+}
+
+class LdoLogicAppToken {
+    # A word of an expression: its kind (string, number, name or op), as written, and where it
+    # starts, from 1.
+    [string]$Kind
+    [string]$Text
+    [int]$Position
+
+    LdoLogicAppToken([string]$kind, [string]$text, [int]$position) {
+        $this.Kind = $kind
+        $this.Text = $text
+        $this.Position = $position
+    }
+}
+
+class LdoLogicAppParser {
+    # A recursive descent over the tokens: a call or a literal, then any indexing.
+    [System.Collections.Generic.List[LdoLogicAppToken]]$Tokens
+    [int]$Next
+    [int]$End
+
+    LdoLogicAppParser([System.Collections.Generic.List[LdoLogicAppToken]]$tokens, [int]$length) {
+        $this.Tokens = $tokens
+        $this.Next = 0
+        $this.End = $length + 1
+    }
+
+    [bool] Done() {
+        return $this.Next -ge $this.Tokens.Count
+    }
+
+    # The next token's text, or '' when there is none.
+    [string] Peek() {
+        if ($this.Done()) { return '' }
+        return $this.Tokens[$this.Next].Text
+    }
+
+    # The next token, which must be one of $wanted (said as the message says it).
+    [LdoLogicAppToken] Take([string]$wanted) {
+        if ($this.Done()) { throw [LdoLogicAppExpressionError]::new("it ends where $wanted is needed", $this.End) }
+        $token = $this.Tokens[$this.Next]
+        $this.Next++
+        return $token
+    }
+
+    [void] Expect([string]$text, [string]$wanted) {
+        $token = $this.Take($wanted)
+        if ($token.Text -cne $text) { throw [LdoLogicAppExpressionError]::new("$wanted is needed, not `"$($token.Text)`"", $token.Position) }
+    }
+
+    [object] Expression() {
+        $node = $this.Primary()
+        while (@('[', '?[', '.', '?.') -ccontains $this.Peek()) {
+            $operator = $this.Take('an index').Text
+            $indexKey = $null
+            if ($operator -ceq '[' -or $operator -ceq '?[') {
+                $indexKey = $this.Expression()
+                $this.Expect(']', '"]"')
+            }
+            else {
+                $property = $this.Take('a property name')
+                if ($property.Kind -cne 'name') {
+                    throw [LdoLogicAppExpressionError]::new("a property name is needed after `"$operator`", not `"$($property.Text)`"", $property.Position)
+                }
+                $indexKey = [LdoLogicAppLiteral]::new($property.Text)
+            }
+            $node = [LdoLogicAppIndex]::new($node, $indexKey, $operator[0] -eq '?')
+        }
+        return $node
+    }
+
+    [object] Primary() {
+        $token = $this.Take('a value')
+        if ($token.Kind -ceq 'string') {
+            return [LdoLogicAppLiteral]::new($token.Text.Substring(1, $token.Text.Length - 2).Replace("''", "'"))
+        }
+        if ($token.Kind -ceq 'number') { return [LdoLogicAppLiteral]::new([LdoLogicAppExpression]::Number($token.Text)) }
+        if ($token.Kind -cne 'name') { throw [LdoLogicAppExpressionError]::new("a value is needed, not `"$($token.Text)`"", $token.Position) }
+        if ($this.Peek() -cne '(') { return $this.BareName($token) }
+        [void]$this.Take('"("')
+        $given = [System.Collections.Generic.List[object]]::new()
+        if ($this.Peek() -cne ')') {
+            $given.Add($this.Expression())
+            while ($this.Peek() -ceq ',') {
+                [void]$this.Take('","')
+                $given.Add($this.Expression())
+            }
+        }
+        $this.Expect(')', '")" or ","')
+        return [LdoLogicAppCall]::new($token.Text, $given.ToArray())
+    }
+
+    # true, false, null or a template's token: the only names that are values without brackets.
+    [object] BareName([LdoLogicAppToken]$token) {
+        if ($token.Text -ceq 'true') { return [LdoLogicAppLiteral]::new($true) }
+        if ($token.Text -ceq 'false') { return [LdoLogicAppLiteral]::new($false) }
+        if ($token.Text -ceq 'null') { return [LdoLogicAppLiteral]::new($null) }
+        if ($token.Text.Contains([LdoLogicAppExpression]::Mark)) { return [LdoLogicAppLiteral]::new($token.Text) }
+        $word = $token.Text
+        throw [LdoLogicAppExpressionError]::new("$word is not a value: a function is called with brackets, $word(...)", $token.Position)
+    }
+}
+
+class LdoLogicAppExpression {
+    # Reading expressions, and what Azure would refuse of them.
+
+    # What an unrendered ${...} becomes (ConvertTo-LdoLogicAppTokenSafeJson).
+    static [string]$Mark = 'LDO_TOKEN'
+
+    # Every function in Microsoft's reference of the language's functions
+    # (learn.microsoft.com/azure/logic-apps/expression-functions-reference).
+    static [string[]]$Functions = @(
+        'action', 'actions', 'add', 'addDays', 'addHours', 'addMinutes', 'addProperty',
+        'addSeconds', 'addToTime', 'and', 'array', 'base64', 'base64ToBinary', 'base64ToJson',
+        'base64ToString', 'binary', 'body', 'bool', 'chunk', 'coalesce', 'concat', 'contains',
+        'convertFromUtc', 'convertTimeZone', 'convertToUtc', 'createArray', 'dataUri',
+        'dataUriToBinary', 'dataUriToString', 'dateDifference', 'dayOfMonth', 'dayOfWeek',
+        'dayOfYear', 'decimal', 'decodeBase64', 'decodeDataUri', 'decodeUriComponent',
+        'decodeXmlName', 'decodeXmlValue', 'div', 'empty', 'encodeBase64', 'encodeUriComponent',
+        'encodeXmlName', 'encodeXmlValue', 'endsWith', 'equals', 'first', 'float',
+        'formatDateTime', 'formatNumber', 'formatTimeSpan', 'formDataMultiValues',
+        'formDataValue', 'getFutureTime', 'getPastTime', 'greater', 'greaterOrEquals', 'guid',
+        'if', 'indexOf', 'int', 'intersection', 'isFloat', 'isInt', 'item', 'items',
+        'iterationIndexes', 'join', 'json', 'last', 'lastIndexOf', 'length', 'less',
+        'lessOrEquals', 'listCallbackUrl', 'max', 'mergeObjects', 'min', 'mod', 'mul',
+        'multipartBody', 'not', 'nthIndexOf', 'or', 'outputs', 'parameters', 'parse',
+        'parseDateTime', 'pow', 'rand', 'range', 'removeProperty', 'replace', 'result',
+        'reverse', 'setProperty', 'skip', 'slice', 'sort', 'split', 'startOfDay', 'startOfHour',
+        'startOfMonth', 'startsWith', 'string', 'strongEquals', 'sub', 'substring',
+        'subtractFromTime', 'take', 'ticks', 'toLower', 'toUpper', 'trigger', 'triggerBody',
+        'triggerFormDataMultiValues', 'triggerFormDataValue', 'triggerMultipartBody',
+        'triggerOutputs', 'trim', 'trimByteOrderMark', 'union', 'uriComponent',
+        'uriComponentToBinary', 'uriComponentToString', 'uriHost', 'uriPath', 'uriPathAndQuery',
+        'uriPort', 'uriQuery', 'uriScheme', 'utcNow', 'variables', 'workflow', 'xml', 'xpath',
+        # Shorthand for body() and outputs(), in the reference until it was rewritten, and still
+        # in workflows the designer wrote then.
+        'actionBody', 'actionOutputs'
+    )
+
+    # Deprecated, with the function the reference says to use instead.
+    static [System.Collections.Specialized.OrderedDictionary]$Deprecated = [ordered]@{
+        'decodeBase64' = 'base64ToString'
+        'parse' = 'json'
+    }
+
+    static [System.Collections.Generic.HashSet[string]]$Known = [LdoLogicAppExpression]::Lowered([LdoLogicAppExpression]::Functions)
+
+    static [regex]$TokenPattern = [regex]::new(
+        "\G(?:(?<string>'(?:[^']|'')*')" +
+        '|(?<number>-?(?:\d+(?:\.\d+)?|\.\d+))' +
+        '|(?<name>[A-Za-z_][A-Za-z0-9_]*)' +
+        '|(?<op>\?\[|\?\.|[(),\[\].]))')
+
+    static [System.Collections.Generic.HashSet[string]] Lowered([string[]]$names) {
+        $lowered = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        foreach ($name in $names) { [void]$lowered.Add([LdoLogicAppExpression]::AsciiLower($name)) }
+        return $lowered
+    }
+
+    # Whether the text, a string value in a definition, holds an expression.
+    static [bool] IsExpression([string]$text) {
+        return ($text.StartsWith('@', [System.StringComparison]::Ordinal) -and -not $text.StartsWith('@@', [System.StringComparison]::Ordinal)) -or
+        $text.Contains('@{')
+    }
+
+    # The expression (without its @ or @{}) as a tree of LdoLogicAppLiteral, LdoLogicAppCall and
+    # LdoLogicAppIndex; an LdoLogicAppExpressionError saying where, when it cannot be read.
+    static [object] Parse([string]$text) {
+        $parser = [LdoLogicAppParser]::new([LdoLogicAppExpression]::Tokens($text), [LdoLogicAppExpression]::Points($text, $text.Length))
+        $node = $parser.Expression()
+        if (-not $parser.Done()) {
+            $token = $parser.Tokens[$parser.Next]
+            throw [LdoLogicAppExpressionError]::new("`"$($token.Text)`" follows the end of it", $token.Position)
+        }
+        return $node
+    }
+
+    static [System.Collections.Generic.List[LdoLogicAppToken]] Tokens([string]$text) {
+        $found = [System.Collections.Generic.List[LdoLogicAppToken]]::new()
+        $at = 0
+        while ($true) {
+            while ($at -lt $text.Length -and [LdoLogicAppExpression]::IsSpace($text[$at])) { $at++ }
+            if ($at -eq $text.Length) { break }
+            $match = [LdoLogicAppExpression]::TokenPattern.Match($text, $at)
+            if (-not $match.Success) {
+                $shown = [string]$text[$at]
+                if ([char]::IsSurrogatePair($text, $at)) { $shown = $text.Substring($at, 2) }
+                throw [LdoLogicAppExpressionError]::new("`"$shown`" is not part of the language", [LdoLogicAppExpression]::Points($text, $at) + 1)
+            }
+            $kind = 'op'
+            foreach ($group in 'string', 'number', 'name') {
+                if ($match.Groups[$group].Success) {
+                    $kind = $group
+                    break
+                }
+            }
+            $found.Add([LdoLogicAppToken]::new($kind, $match.Value, [LdoLogicAppExpression]::Points($text, $at) + 1))
+            $at += $match.Length
+        }
+        if ($found.Count -eq 0) { throw [LdoLogicAppExpressionError]::new('it is empty', 0) }
+        return $found
+    }
+
+    # Whitespace as Python's str.isspace has it, which takes the separators U+001C to U+001F too.
+    static [bool] IsSpace([char]$character) {
+        return [char]::IsWhiteSpace($character) -or ([int]$character -ge 0x1C -and [int]$character -le 0x1F)
+    }
+
+    # A number as written: a whole one exactly, one with a point as a double.
+    static [object] Number([string]$text) {
+        $culture = [System.Globalization.CultureInfo]::InvariantCulture
+        try {
+            if ($text.Contains('.')) { return [double]::Parse($text, $culture) }
+            $whole = [System.Numerics.BigInteger]::Parse($text, $culture)
+            if ($whole -ge [long]::MinValue -and $whole -le [long]::MaxValue) { return [long]$whole }
+            return $whole
+        }
+        catch [System.FormatException] {
+            return $text # digits .NET does not read as a number: the value is not needed to check
+        }
+    }
+
+    # How many characters come before the index, a pair of surrogates one, as Python counts them.
+    static [int] Points([string]$text, [int]$index) {
+        if ($text -cnotmatch '[\ud800-\udfff]') { return $index }
+        $count = $index
+        for ($i = 1; $i -lt $index; $i++) {
+            if ([char]::IsLowSurrogate($text[$i]) -and [char]::IsHighSurrogate($text[$i - 1])) { $count-- }
+        }
+        return $count
+    }
+
+    # The text in parts: an expression, or literal text. @expression is one expression, @@ at the
+    # start writes a literal @, and @{...} holds one anywhere (@@{ writes a literal @{). Text in
+    # quotes inside may hold braces. An @{ never closed is an LdoLogicAppExpressionError.
+    static [LdoLogicAppSegment[]] Segments([string]$text) {
+        $ordinal = [System.StringComparison]::Ordinal
+        if ($text.StartsWith('@@', $ordinal)) { return @([LdoLogicAppSegment]::new($false, $text.Substring(1))) }
+        if ($text.StartsWith('@', $ordinal) -and -not $text.StartsWith('@{', $ordinal)) {
+            return @([LdoLogicAppSegment]::new($true, $text.Substring(1)))
+        }
+        $parts = [System.Collections.Generic.List[LdoLogicAppSegment]]::new()
+        $literal = [System.Text.StringBuilder]::new()
+        $at = 0
+        $start = $text.IndexOf('@{', $at, $ordinal)
+        while ($start -ge 0) {
+            if ($start -gt 0 -and $text[$start - 1] -eq '@') {
+                # @@{ is a literal @{
+                [void]$literal.Append($text, $at, [Math]::Max(0, $start - 1 - $at)).Append('@{')
+                $at = $start + 2
+            }
+            else {
+                [void]$literal.Append($text, $at, $start - $at)
+                if ($literal.Length -gt 0) {
+                    $parts.Add([LdoLogicAppSegment]::new($false, $literal.ToString()))
+                    [void]$literal.Clear()
+                }
+                $end = [LdoLogicAppExpression]::ClosingBrace($text, $start + 2)
+                $parts.Add([LdoLogicAppSegment]::new($true, $text.Substring($start + 2, $end - $start - 2)))
+                $at = $end + 1
+            }
+            $start = $text.IndexOf('@{', $at, $ordinal)
+        }
+        [void]$literal.Append($text, $at, $text.Length - $at)
+        if ($literal.Length -gt 0) { $parts.Add([LdoLogicAppSegment]::new($false, $literal.ToString())) }
+        return $parts.ToArray()
+    }
+
+    # Where the } closing an @{ is: the first outside text in quotes. The language has no braces
+    # of its own, so one before it is a fault Parse names.
+    static [int] ClosingBrace([string]$text, [int]$from) {
+        $quoted = $false
+        for ($i = $from; $i -lt $text.Length; $i++) {
+            if ($text[$i] -eq "'") { $quoted = -not $quoted } # '' inside text closes and reopens it
+            elseif (-not $quoted -and $text[$i] -eq '}') { return $i }
+        }
+        throw [LdoLogicAppExpressionError]::new('its @{ is never closed with }', [LdoLogicAppExpression]::Points($text, $from - 1))
+    }
+
+    # Every function call in the tree, outermost first.
+    static [LdoLogicAppCall[]] CallsIn([object]$node) {
+        $found = [System.Collections.Generic.List[LdoLogicAppCall]]::new()
+        [LdoLogicAppExpression]::AddCalls($node, $found)
+        return $found.ToArray()
+    }
+
+    static [void] AddCalls([object]$node, [System.Collections.Generic.List[LdoLogicAppCall]]$found) {
+        if ($node -is [LdoLogicAppCall]) {
+            $found.Add($node)
+            foreach ($argument in $node.Arguments) { [LdoLogicAppExpression]::AddCalls($argument, $found) }
+        }
+        elseif ($node -is [LdoLogicAppIndex]) {
+            [LdoLogicAppExpression]::AddCalls($node.Base, $found)
+            [LdoLogicAppExpression]::AddCalls($node.Key, $found)
+        }
+    }
+
+    # What Azure would refuse in the expressions a string value holds: one it cannot read, a
+    # function the language does not have (naming the one meant); and warn of a deprecated
+    # function. A value holding a template's token that cannot be read is passed over: what the
+    # token renders to may make it whole.
+    static [LdoLogicAppProblem[]] Problems([string]$text) {
+        $parts = $null
+        try {
+            $parts = [LdoLogicAppExpression]::Segments($text)
+        }
+        catch [LdoLogicAppExpressionError] {
+            if ($text.Contains([LdoLogicAppExpression]::Mark)) { return @() }
+            return @([LdoLogicAppExpression]::Unreadable($text, 0, [LdoLogicAppExpression]::Cause($_.Exception)))
+        }
+        $ordinal = [System.StringComparison]::Ordinal
+        $whole = $text.StartsWith('@', $ordinal) -and -not ($text.StartsWith('@{', $ordinal) -or $text.StartsWith('@@', $ordinal))
+        $found = [System.Collections.Generic.List[LdoLogicAppProblem]]::new()
+        foreach ($part in $parts) {
+            if (-not $part.IsExpression) { continue }
+            if ($whole) { $found.AddRange([LdoLogicAppExpression]::ExpressionProblems($part.Text, '@' + $part.Text, 1)) }
+            else { $found.AddRange([LdoLogicAppExpression]::ExpressionProblems($part.Text, '@{' + $part.Text + '}', 2)) }
+        }
+        return $found.ToArray()
+    }
+
+    static [LdoLogicAppProblem[]] ExpressionProblems([string]$expression, [string]$shown, [int]$offset) {
+        $node = $null
+        try {
+            $node = [LdoLogicAppExpression]::Parse($expression)
+        }
+        catch [LdoLogicAppExpressionError] {
+            if ($expression.Contains([LdoLogicAppExpression]::Mark)) { return @() }
+            return @([LdoLogicAppExpression]::Unreadable($shown, $offset, [LdoLogicAppExpression]::Cause($_.Exception)))
+        }
+        $found = [System.Collections.Generic.List[LdoLogicAppProblem]]::new()
+        foreach ($call in [LdoLogicAppExpression]::CallsIn($node)) {
+            $problem = [LdoLogicAppExpression]::FunctionProblem($call.Name)
+            if ($null -ne $problem) { $found.Add($problem) }
+        }
+        return $found.ToArray()
+    }
+
+    # What Azure would make of a call to the function: an error when the language has no such
+    # function (naming the one meant), a warning when it is deprecated, and null otherwise, or
+    # when a template's token names it.
+    static [LdoLogicAppProblem] FunctionProblem([string]$name) {
+        $lowered = [LdoLogicAppExpression]::AsciiLower($name)
+        if (-not [LdoLogicAppExpression]::Known.Contains($lowered)) {
+            if ($name.Contains([LdoLogicAppExpression]::Mark)) { return $null }
+            $message = "$($name)() is not a function the workflow definition language has"
+            $meant = [LdoLogicAppExpression]::Closest($name, [LdoLogicAppExpression]::Functions)
+            if ($null -ne $meant) { $message += ": did you mean $($meant)()?" }
+            return [LdoLogicAppProblem]::new('error', 'expression-unknown-function', $message)
+        }
+        foreach ($old in [LdoLogicAppExpression]::Deprecated.get_Keys()) {
+            if ([LdoLogicAppExpression]::AsciiLower($old) -ceq $lowered) {
+                $instead = [LdoLogicAppExpression]::Deprecated[$old]
+                return [LdoLogicAppProblem]::new('warning', 'expression-deprecated', "$($name)() is deprecated: use $($instead)() instead")
+            }
+        }
+        return $null
+    }
+
+    # An expression that cannot be read, as written ($shown, the expression starting $offset
+    # characters into it), and where: a long one is shown around the fault.
+    static [LdoLogicAppProblem] Unreadable([string]$shown, [int]$offset, [LdoLogicAppExpressionError]$fault) {
+        if ($fault.Position -eq 0) {
+            return [LdoLogicAppProblem]::new('error', 'expression-syntax', "cannot read $($shown): $($fault.Reason)")
+        }
+        $at = $fault.Position + $offset
+        $message = "cannot read $([LdoLogicAppExpression]::Around($shown, $at)): $($fault.Reason) (character $at)"
+        return [LdoLogicAppProblem]::new('error', 'expression-syntax', $message)
+    }
+
+    # The text if it is short; else the 60 characters around the position, marked as part of more
+    # with ..., characters counted as Python counts them.
+    static [string] Around([string]$shown, [int]$position) {
+        $characters = [System.Collections.Generic.List[string]]::new()
+        for ($i = 0; $i -lt $shown.Length; $i++) {
+            if ([char]::IsSurrogatePair($shown, $i)) {
+                $characters.Add($shown.Substring($i, 2))
+                $i++
+            }
+            else {
+                $characters.Add([string]$shown[$i])
+            }
+        }
+        if ($characters.Count -le 60) { return $shown }
+        $start = [Math]::Max(0, $position - 40)
+        $end = [Math]::Min($characters.Count, $start + 60)
+        $before = if ($start -gt 0) { '...' } else { '' }
+        $after = if ($end -lt $characters.Count) { '...' } else { '' }
+        return $before + [string]::Join('', $characters.ToArray(), $start, $end - $start) + $after
+    }
+
+    # The name the word was most likely meant to be: the same but for case, else within a few
+    # letters (a third of its length, at least one), the first of the nearest; null when none is
+    # that close. The Json module's LdoJsonSchema.Close, and the ldo CLI's core.util.closest.
+    static [object] Closest([string]$word, [string[]]$names) {
+        $lowered = [LdoLogicAppExpression]::CodePoints([LdoLogicAppExpression]::AsciiLower($word))
+        $best = $null
+        $nearest = [Math]::Max(1, [Math]::Floor($lowered.Count / 3)) + 1
+        foreach ($candidate in $names) {
+            $distance = [LdoLogicAppExpression]::Distance($lowered, [LdoLogicAppExpression]::CodePoints([LdoLogicAppExpression]::AsciiLower($candidate)))
+            if ($distance -lt $nearest) {
+                $best = $candidate
+                $nearest = $distance
+            }
+        }
+        return $best
+    }
+
+    # The text with A to Z in lower case and nothing else changed, as the engine reads names.
+    static [string] AsciiLower([string]$text) {
+        $chars = $text.ToCharArray()
+        for ($i = 0; $i -lt $chars.Count; $i++) {
+            $code = [int]$chars[$i]
+            if ($code -ge 65 -and $code -le 90) { $chars[$i] = [char]($code + 32) }
+        }
+        return [string]::new($chars)
+    }
+
+    static [int[]] CodePoints([string]$text) {
+        $points = [System.Collections.Generic.List[int]]::new()
+        for ($i = 0; $i -lt $text.Length; $i++) {
+            if ([char]::IsSurrogatePair($text, $i)) {
+                $points.Add([char]::ConvertToUtf32($text, $i))
+                $i++
+            }
+            else {
+                $points.Add([int]$text[$i])
+            }
+        }
+        return $points.ToArray()
+    }
+
+    # How many letters to add, drop or change to make one text the other (Levenshtein).
+    static [int] Distance([int[]]$first, [int[]]$second) {
+        $previous = [int[]]::new($second.Count + 1)
+        for ($j = 0; $j -le $second.Count; $j++) { $previous[$j] = $j }
+        for ($i = 1; $i -le $first.Count; $i++) {
+            $current = [int[]]::new($second.Count + 1)
+            $current[0] = $i
+            for ($j = 1; $j -le $second.Count; $j++) {
+                $cost = if ($first[$i - 1] -eq $second[$j - 1]) { 0 } else { 1 }
+                $current[$j] = [Math]::Min([Math]::Min($previous[$j] + 1, $current[$j - 1] + 1), $previous[$j - 1] + $cost)
+            }
+            $previous = $current
+        }
+        return $previous[$second.Count]
+    }
+
+    # The exception thrown, under the MethodInvocationException PowerShell wraps around one thrown
+    # from a method a method called.
+    static [System.Exception] Cause([System.Exception]$exception) {
+        while ($exception -is [System.Management.Automation.MethodInvocationException] -and $null -ne $exception.InnerException) {
+            $exception = $exception.InnerException
+        }
+        return $exception
+    }
+
+    # Each string in the definition's triggers, actions and outputs that holds an expression, as
+    # pairs of its path in the definition and the string. An action's description and metadata
+    # are notes, not evaluated, so are passed over.
+    static [System.Collections.Generic.List[object[]]] Values([object]$definition) {
+        $found = [System.Collections.Generic.List[object[]]]::new()
+        if ($definition -isnot [System.Collections.IDictionary]) { return $found }
+        foreach ($section in 'triggers', 'actions') {
+            if ($definition.Contains($section) -and $definition[$section] -is [System.Collections.IDictionary]) {
+                [LdoLogicAppExpression]::AddSteps($definition[$section], [object[]]@($section), $found)
+            }
+        }
+        if ($definition.Contains('outputs')) { [LdoLogicAppExpression]::AddStrings($definition['outputs'], [object[]]@('outputs'), $found) }
+        return $found
+    }
+
+    # The expressions of each trigger or action, and of the actions inside a loop, a condition
+    # and its else, a switch's cases and default, and a scope.
+    static [void] AddSteps([System.Collections.IDictionary]$steps, [object[]]$path, [System.Collections.Generic.List[object[]]]$found) {
+        foreach ($name in @($steps.get_Keys())) {
+            $step = $steps[$name]
+            if ($step -isnot [System.Collections.IDictionary]) { continue }
+            foreach ($stepKey in @($step.get_Keys())) {
+                $value = $step[$stepKey]
+                $place = [LdoLogicAppExpression]::Extended([LdoLogicAppExpression]::Extended($path, $name), $stepKey)
+                if ($stepKey -ceq 'description' -or $stepKey -ceq 'metadata') { continue }
+                if ($stepKey -ceq 'else' -or $stepKey -ceq 'default') {
+                    [LdoLogicAppExpression]::AddBranch($value, $place, $found)
+                }
+                elseif ($stepKey -ceq 'cases' -and $value -is [System.Collections.IDictionary]) {
+                    foreach ($case in @($value.get_Keys())) {
+                        [LdoLogicAppExpression]::AddBranch($value[$case], [LdoLogicAppExpression]::Extended($place, $case), $found)
+                    }
+                }
+                elseif ($stepKey -ceq 'actions' -and $value -is [System.Collections.IDictionary]) {
+                    [LdoLogicAppExpression]::AddSteps($value, $place, $found)
+                }
+                else {
+                    [LdoLogicAppExpression]::AddStrings($value, $place, $found)
+                }
+            }
+        }
+    }
+
+    static [void] AddBranch([object]$branch, [object[]]$path, [System.Collections.Generic.List[object[]]]$found) {
+        if ($branch -isnot [System.Collections.IDictionary]) { return }
+        foreach ($branchKey in @($branch.get_Keys())) {
+            $value = $branch[$branchKey]
+            $place = [LdoLogicAppExpression]::Extended($path, $branchKey)
+            if ($branchKey -ceq 'actions' -and $value -is [System.Collections.IDictionary]) {
+                [LdoLogicAppExpression]::AddSteps($value, $place, $found)
+            }
+            else {
+                [LdoLogicAppExpression]::AddStrings($value, $place, $found)
+            }
+        }
+    }
+
+    static [void] AddStrings([object]$value, [object[]]$path, [System.Collections.Generic.List[object[]]]$found) {
+        if ($value -is [string]) {
+            if ([LdoLogicAppExpression]::IsExpression($value)) {
+                $pair = [object[]]::new(2)
+                $pair[0] = $path
+                $pair[1] = $value
+                $found.Add($pair)
+            }
+        }
+        elseif ($value -is [System.Collections.IDictionary]) {
+            foreach ($valueKey in @($value.get_Keys())) {
+                [LdoLogicAppExpression]::AddStrings($value[$valueKey], [LdoLogicAppExpression]::Extended($path, [string]$valueKey), $found)
+            }
+        }
+        elseif ($value -is [System.Collections.IList]) {
+            for ($i = 0; $i -lt $value.Count; $i++) {
+                [LdoLogicAppExpression]::AddStrings($value[$i], [LdoLogicAppExpression]::Extended($path, $i), $found)
+            }
+        }
+    }
+
+    # A path with one more step: a new array, as + would flatten a step that is a list.
+    static [object[]] Extended([object[]]$path, [object]$step) {
+        $longer = [object[]]::new($path.Count + 1)
+        $path.CopyTo($longer, 0)
+        $longer[$path.Count] = $step
+        return $longer
+    }
+
+    # The path to a value in the definition, written as Get-LdoJsonValue reads one: alert.severity,
+    # or alert["odd.key"] for a key a plain name cannot spell, and [0] for an item.
+    static [string] Subject([object[]]$path) {
+        $written = ''
+        foreach ($step in $path) {
+            if ($step -isnot [string]) {
+                $written = $written + '[' + $step + ']'
+            }
+            elseif ($step -cmatch '\A[^.\[\]\s"'']+\z') {
+                if ($written) { $written = $written + '.' + $step } else { $written = $step }
+            }
+            else {
+                $written = $written + '["' + $step.Replace('\', '\\').Replace('"', '\"') + '"]'
+            }
+        }
+        return $written
+    }
+}
+
+# -------------------------------------------------------------------------------------------------
 # Private helpers
 # -------------------------------------------------------------------------------------------------
 
@@ -86,8 +734,15 @@ function ConvertTo-LdoLogicAppTokenSafeJson {
         render to. That is fine for the shape checks this module performs, but it means this is not
         a substitute for rendering when a VALUE matters.
 
+        With -SameLength each token is blanked with as many characters as it has (line breaks
+        kept), and $${ is left as written, so every line and column is the file's: for placing
+        what is said of a value, not for reading it.
+
     .PARAMETER Json
         The raw file or string content.
+
+    .PARAMETER SameLength
+        Blank each token character for character, keeping every line and column where it was.
 
     .EXAMPLE
         ConvertTo-LdoLogicAppTokenSafeJson -Json (Get-Content -Raw ./workflow.json.tftpl)
@@ -100,7 +755,9 @@ function ConvertTo-LdoLogicAppTokenSafeJson {
     param(
         [Parameter(Mandatory)]
         [AllowEmptyString()]
-        [string]$Json
+        [string]$Json,
+
+        [switch]$SameLength
     )
 
     $builder = [System.Text.StringBuilder]::new($Json.Length)
@@ -133,7 +790,7 @@ function ConvertTo-LdoLogicAppTokenSafeJson {
 
         # $${ is an escaped literal in templatefile: it renders as ${ and is not a token.
         if ($character -eq '$' -and $index + 2 -lt $Json.Length -and $Json[$index + 1] -eq '$' -and $Json[$index + 2] -eq '{') {
-            [void]$builder.Append('${')
+            [void]$builder.Append($(if ($SameLength) { '$${' } else { '${' }))
             $index += 3
             continue
         }
@@ -150,6 +807,19 @@ function ConvertTo-LdoLogicAppTokenSafeJson {
                 $scan++
             }
 
+            if ($scan -lt $Json.Length -and $SameLength) {
+                # As many characters as the token, a pair of surrogates one, as columns count them.
+                $blank = [System.Text.StringBuilder]::new()
+                for ($at = $index; $at -le $scan; $at++) {
+                    if ($Json[$at] -eq "`n") { [void]$blank.Append("`n") }
+                    elseif (-not ([char]::IsLowSurrogate($Json[$at]) -and $at -gt $index -and [char]::IsHighSurrogate($Json[$at - 1]))) { [void]$blank.Append('_') }
+                }
+                $written = $blank.ToString()
+                if (-not $inString) { $written = '"' + $written.Substring(1, $written.Length - 2) + '"' }
+                [void]$builder.Append($written)
+                $index = $scan + 1
+                continue
+            }
             if ($scan -lt $Json.Length) {
                 # Inside a string the marker is bare; in value position it needs its own quotes.
                 [void]$builder.Append($(if ($inString) { 'LDO_TOKEN' } else { '"LDO_TOKEN"' }))
@@ -336,6 +1006,221 @@ function Get-LdoLogicAppActionNode {
     }
 }
 
+function Test-LdoLogicAppTokenAt {
+    <#
+    .SYNOPSIS
+        Returns true when a value, or a key on the way to it, is an unrendered Terraform token.
+
+    .DESCRIPTION
+        Internal. Nothing can be said of what a ${token} renders to until it is rendered, so a
+        schema problem at one is passed over. The definition is the token-safe one, where each
+        token reads as LDO_TOKEN (ConvertTo-LdoLogicAppTokenSafeJson).
+
+    .PARAMETER Definition
+        The definition, as ConvertFrom-LdoJson reads it.
+
+    .PARAMETER Path
+        The keys and item numbers leading to the value.
+
+    .EXAMPLE
+        Test-LdoLogicAppTokenAt -Definition $definition -Path @('actions', 'Wait', 'inputs')
+
+    .OUTPUTS
+        System.Boolean
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [AllowNull()][object]$Definition,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Path
+    )
+
+    $node = $Definition
+    foreach ($step in $Path) {
+        if ($step -is [string] -and $step.Contains('LDO_TOKEN')) { return $true }
+        if ($node -is [System.Collections.IDictionary] -and $step -is [string] -and $node.Contains($step)) { $node = $node[$step] }
+        elseif ($node -is [System.Collections.IList] -and $step -isnot [string] -and [int]$step -lt $node.Count) { $node = $node[$step] }
+        else { return $false }
+    }
+    return $node -is [string] -and $node.Contains('LDO_TOKEN')
+}
+
+function Read-LdoLogicAppDefinition {
+    <#
+    .SYNOPSIS
+        Reads an export's definition as the Json module reads JSON, to check and place what is in it.
+
+    .DESCRIPTION
+        Internal. ConvertFrom-Json turns text that looks like a date into a DateTime and keeps no
+        order a check can rely on, so the checks that name a value (expressions, the schema) read
+        the export again with ConvertFrom-LdoJson: keys in order, strings as written, each
+        Terraform token as LDO_TOKEN. It is read with -Repair, so text ConvertFrom-Json took (a
+        comment, a trailing comma) is still checked, but then nothing is placed.
+
+        Returns the definition, the keys leading to it in a file of the export's shape, and what
+        Get-LdoLogicAppPlace needs to place a value, worked out once, when first asked.
+
+    .PARAMETER Export
+        The export, as ConvertFrom-LdoLogicAppExport returns it.
+
+    .EXAMPLE
+        $read = Read-LdoLogicAppDefinition -Export (ConvertFrom-LdoLogicAppExport -Path ./export.json)
+
+    .OUTPUTS
+        System.Management.Automation.PSCustomObject
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory)][object]$Export
+    )
+
+    $document = @(ConvertFrom-LdoJson -Content (ConvertTo-LdoLogicAppTokenSafeJson -Json $Export.Text) -Repair)[0]
+    # Where the definition sits in a file of each shape.
+    $at = [object[]]@()
+    if ($Export.Shape -eq 'ArmResource') { $at = [object[]]@('properties', 'definition') }
+    elseif ($Export.Shape -eq 'CodeView') { $at = [object[]]@('definition') }
+    $definition = $document
+    foreach ($step in $at) { $definition = $definition[$step] }
+
+    return [pscustomobject]@{
+        Source = $Export.Source
+        Text = $Export.Text
+        Definition = $definition
+        At = $at
+        Places = $null
+        Placed = $false
+    }
+}
+
+function Get-LdoLogicAppPlace {
+    <#
+    .SYNOPSIS
+        Returns the line and column of a value in a definition, in the file as written.
+
+    .DESCRIPTION
+        Internal. The file is read for places once, with each Terraform token blanked character
+        for character, so every line and column is the file's own. Returns nothing when the value
+        cannot be placed: a token across lines inside a string, or text that is not strict JSON.
+
+    .PARAMETER Read
+        The definition, as Read-LdoLogicAppDefinition returns it.
+
+    .PARAMETER Path
+        The keys and item numbers leading to the value in the definition.
+
+    .PARAMETER Key
+        Place the value's key rather than the value.
+
+    .EXAMPLE
+        $line, $column = Get-LdoLogicAppPlace -Read $read -Path @('actions', 'Send', 'type')
+
+    .OUTPUTS
+        System.Int32
+    #>
+    [CmdletBinding()]
+    [OutputType([int])]
+    param(
+        [Parameter(Mandatory)][object]$Read,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Path,
+        [switch]$Key
+    )
+
+    if (-not $Read.Placed) {
+        $Read.Placed = $true
+        try { $Read.Places = Get-LdoJsonPlace -Content (ConvertTo-LdoLogicAppTokenSafeJson -Json $Read.Text -SameLength) }
+        catch { Write-LdoLog -Level DEBUG -Message "'$($Read.Source)': cannot place what is found: $($_.Exception.Message)" }
+    }
+    if ($null -eq $Read.Places) { return }
+    $full = [System.Collections.Generic.List[object]]::new([object[]]$Read.At)
+    $full.AddRange($Path)
+    return $Read.Places.At($full.ToArray(), [bool]$Key)
+}
+
+function Get-LdoLogicAppExpressionProblem {
+    <#
+    .SYNOPSIS
+        Returns what Azure would refuse of the expressions in a definition, placed in the file.
+
+    .DESCRIPTION
+        Internal: the expression half of Test-LdoLogicAppDefinition, the twin of the ldo CLI's
+        logicapps.checks.expression_findings. Every string in the triggers, actions (however
+        nested) and outputs that holds an expression is read (Test-LdoLogicAppExpression), and
+        each problem is named by the value's path in the definition and placed at it. An
+        action's description and metadata are notes, not evaluated, so are passed over.
+
+    .PARAMETER Read
+        The definition, as Read-LdoLogicAppDefinition returns it.
+
+    .EXAMPLE
+        Get-LdoLogicAppExpressionProblem -Read (Read-LdoLogicAppDefinition -Export $export)
+
+    .OUTPUTS
+        System.Management.Automation.PSCustomObject
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory)][object]$Read
+    )
+
+    foreach ($pair in [LdoLogicAppExpression]::Values($Read.Definition)) {
+        foreach ($problem in [LdoLogicAppExpression]::Problems($pair[1])) {
+            $place = @(Get-LdoLogicAppPlace -Read $Read -Path $pair[0])
+            [pscustomobject]@{
+                Severity = if ($problem.Severity -ceq 'error') { 'Error' } else { 'Warning' }
+                Rule = $problem.Rule
+                Message = "$([LdoLogicAppExpression]::Subject($pair[0])): $($problem.Message)"
+                Line = if ($place.Count -eq 2) { $place[0] } else { $null }
+                Column = if ($place.Count -eq 2) { $place[1] } else { $null }
+            }
+        }
+    }
+}
+
+function Get-LdoLogicAppSchemaProblem {
+    <#
+    .SYNOPSIS
+        Returns what a definition breaks of a JSON Schema, placed in the file.
+
+    .DESCRIPTION
+        Internal: the -Schema half of Test-LdoLogicAppDefinition, the twin of the ldo CLI's
+        logicapps.checks.schema_findings. Each problem is placed at the line and column of the
+        value or key at fault in the file as written, Terraform tokens and all. A value a token
+        has yet to fill in is passed over.
+
+    .PARAMETER Read
+        The definition, as Read-LdoLogicAppDefinition returns it.
+
+    .PARAMETER Schema
+        The schema, as Read-LdoJsonSchema returns it.
+
+    .EXAMPLE
+        Get-LdoLogicAppSchemaProblem -Read $read -Schema (Read-LdoJsonSchema -Path (Get-LdoLogicAppSchema))
+
+    .OUTPUTS
+        System.Management.Automation.PSCustomObject
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory)][object]$Read,
+        [Parameter(Mandatory)][object]$Schema
+    )
+
+    foreach ($problem in $Schema.Check($Read.Definition)) {
+        if (Test-LdoLogicAppTokenAt -Definition $Read.Definition -Path $problem.Path) { continue }
+        $place = @(Get-LdoLogicAppPlace -Read $Read -Path $problem.Path -Key:$problem.Key)
+        [pscustomobject]@{
+            Severity = if ($problem.Severity -ceq 'error') { 'Error' } else { 'Warning' }
+            Rule = $problem.Rule
+            Message = $problem.Message
+            Line = if ($place.Count -eq 2) { $place[0] } else { $null }
+            Column = if ($place.Count -eq 2) { $place[1] } else { $null }
+        }
+    }
+}
+
 # -------------------------------------------------------------------------------------------------
 # Shape detection and unwrapping
 # -------------------------------------------------------------------------------------------------
@@ -510,7 +1395,7 @@ function Get-LdoLogicAppParameterStatus {
 
         $wrapperNames = @()
         if ($null -ne $export.ParameterValues) {
-            $wrapperNames = @($export.ParameterValues.PSObject.Properties.Name)
+            $wrapperNames = @($export.ParameterValues.PSObject.Properties | ForEach-Object { $_.Name })
         }
 
         foreach ($declaration in $export.Declarations.PSObject.Properties) {
@@ -578,6 +1463,120 @@ function Get-LdoLogicAppParameterStatus {
     }
 }
 
+function Get-LdoLogicAppSchema {
+    <#
+    .SYNOPSIS
+        Gives the path of Logic Apps' workflow definition schema, corrected, as this module ships it.
+
+    .DESCRIPTION
+        Microsoft's JSON Schema of the Workflow Definition Language (2016-06-01), the schema every
+        definition's $schema names, has not changed since 2018: it refuses much the runtime takes
+        (values in lower case, an expression where it wants a number) and misses mistakes it
+        should find (the actions inside loops, conditions, switches and scopes). This module ships
+        it corrected, the same file as the ldo CLI's (ldo logicapp schema), with Microsoft's MIT
+        notice in its $comment.
+
+        Give the path to -SchemaPath on Test-LdoJson or Test-LdoYaml to check a bare definition,
+        use Test-LdoLogicAppDefinition -Schema for an exported one, or copy the file for an
+        editor. Nothing touches the network.
+
+    .EXAMPLE
+        Test-LdoJson -Path ./dist/router.json -SchemaPath (Get-LdoLogicAppSchema)
+
+    .EXAMPLE
+        Copy-Item -LiteralPath (Get-LdoLogicAppSchema) -Destination ./wdl.schema.json
+
+    .OUTPUTS
+        System.String
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+
+    return (Join-Path $PSScriptRoot 'workflow-definition.schema.json')
+}
+
+function Test-LdoLogicAppExpression {
+    <#
+    .SYNOPSIS
+        Checks the Workflow Definition Language expressions a string value holds, offline.
+
+    .DESCRIPTION
+        A string value in a Logic App definition is an expression when it starts with @ (@@
+        writes a literal @), and holds one anywhere as @{...} (@@{ writes a literal @{). Azure
+        refuses to save a workflow holding an expression it cannot read, or one calling a function
+        the language does not have. This finds both without deploying anything, naming the
+        function meant, and warns of a function Microsoft has deprecated.
+
+        Returns a finding for each problem, with the Value, its Severity (error or warning), Rule
+        (expression-syntax, expression-unknown-function or expression-deprecated) and Message;
+        nothing for a value with nothing wrong. With -Quiet it returns true when there is no error
+        (with -Strict, no warning either).
+
+        Function names are read in any case, as the engine reads them. An unrendered Terraform
+        token reads as LDO_TOKEN, as ConvertFrom-LdoLogicAppExport gives it, and is taken as a
+        value: an expression it leaves unreadable is passed over, as what it renders to may make
+        it whole. Test-LdoLogicAppDefinition runs this over every trigger, action and output.
+
+        The twin of the ldo CLI's microsoft.logicapps.expressions.problems, held to the same cases.
+
+    .PARAMETER Value
+        One or more string values from a definition, from the pipeline too.
+
+    .PARAMETER Quiet
+        Return true or false instead of the findings: false when any is an error.
+
+    .PARAMETER Strict
+        With -Quiet, return false for a warning too.
+
+    .EXAMPLE
+        Test-LdoLogicAppExpression "@{concatt('a')} and @{sbustring('b', 1)}"
+
+    .EXAMPLE
+        if (-not (Test-LdoLogicAppExpression -Value $value -Quiet)) { throw 'Azure would refuse it' }
+
+    .OUTPUTS
+        System.Management.Automation.PSCustomObject
+
+    .OUTPUTS
+        System.Boolean
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject], [bool])]
+    param(
+        [Parameter(Mandatory, Position = 0, ValueFromPipeline)]
+        [AllowEmptyString()]
+        [string[]]$Value,
+
+        [switch]$Quiet,
+
+        [switch]$Strict
+    )
+
+    begin {
+        $found = [System.Collections.Generic.List[object]]::new()
+    }
+
+    process {
+        foreach ($text in $Value) {
+            foreach ($problem in [LdoLogicAppExpression]::Problems($text)) {
+                $found.Add([pscustomobject]@{
+                        Value = $text
+                        Severity = $problem.Severity
+                        Rule = $problem.Rule
+                        Message = $problem.Message
+                    })
+            }
+        }
+    }
+
+    end {
+        if (-not $Quiet) { return $found.ToArray() }
+        $failing = @($found | Where-Object { $_.Severity -ceq 'error' -or ($Strict -and $_.Severity -ceq 'warning') })
+        return $failing.Count -eq 0
+    }
+}
+
 function Test-LdoLogicAppDefinition {
     <#
     .SYNOPSIS
@@ -591,15 +1590,29 @@ function Test-LdoLogicAppDefinition {
           * a declared parameter with no value from any source,
           * a supplied parameter the definition does not declare,
           * connections wired with no $connections declaration in the definition,
-          * a named callback trigger that does not exist in the definition.
+          * a named callback trigger that does not exist in the definition,
+          * an expression Azure cannot read, or a call to a function the language does not have
+            (expression-syntax, expression-unknown-function).
 
         Warnings (it deploys, then surprises you):
           * no triggers block, so nothing can start the workflow,
           * no actions block,
-          * a $connections declaration with nothing wired to it.
+          * a $connections declaration with nothing wired to it,
+          * a function Microsoft has deprecated (expression-deprecated).
+
+        Every string in the triggers, actions (however nested) and outputs that holds an
+        expression is read as Test-LdoLogicAppExpression reads one, and each problem is named by
+        the value's path in the definition and placed at its line and column.
+
+        With -Schema the definition is checked against Logic Apps' own schema too, corrected for
+        what the runtime takes (Get-LdoLogicAppSchema): a misspelt action type, a retry policy the
+        language has no such value for, an action missing what its type needs. Those findings
+        carry the rule names Test-LdoJson gives (schema-enum, schema-one-of, schema-required),
+        placed in the file as written. A value an unrendered ${token} fills in is passed over.
 
         Returns a boolean by default so it drops straight into an if. Use -Detailed to get the
-        finding objects for a report.
+        finding objects for a report: each has Source, Workflow, Shape, Severity, Rule, Message,
+        Line and Column (Line and Column are empty for a finding about the file as a whole).
 
     .PARAMETER Path
         Path to a .json or .json.tftpl file. Unrendered ${tokens} are tolerated.
@@ -616,11 +1629,17 @@ function Test-LdoLogicAppDefinition {
     .PARAMETER CallbackTriggerName
         A trigger expected to be callable, checked against the definition's triggers.
 
+    .PARAMETER Schema
+        Check the definition against Logic Apps' workflow definition schema too, offline.
+
     .PARAMETER Detailed
         Return finding objects instead of a boolean.
 
     .EXAMPLE
         if (-not (Test-LdoLogicAppDefinition -Path ./export.json)) { throw 'invalid' }
+
+    .EXAMPLE
+        Test-LdoLogicAppDefinition -Path ./dist/router.json -Schema -Detailed | Format-Table Line, Column, Rule, Message
 
     .EXAMPLE
         Get-ChildItem ./templates/*.json.tftpl | Test-LdoLogicAppDefinition -Detailed
@@ -649,8 +1668,16 @@ function Test-LdoLogicAppDefinition {
 
         [string]$CallbackTriggerName,
 
+        [switch]$Schema,
+
         [switch]$Detailed
     )
+
+    begin {
+        # Read once for every definition piped in: the schema is large.
+        $rules = $null
+        if ($Schema) { $rules = Read-LdoJsonSchema -Path (Get-LdoLogicAppSchema) }
+    }
 
     process {
         $export = if ($PSCmdlet.ParameterSetName -eq 'Path') {
@@ -662,7 +1689,7 @@ function Test-LdoLogicAppDefinition {
 
         $findings = [System.Collections.Generic.List[pscustomobject]]::new()
         $addFinding = {
-            param([string]$Severity, [string]$Rule, [string]$Message)
+            param([string]$Severity, [string]$Rule, [string]$Message, [object]$Line = $null, [object]$Column = $null)
             $findings.Add([pscustomobject]@{
                     Source = $export.Source
                     Workflow = $export.Name
@@ -670,6 +1697,8 @@ function Test-LdoLogicAppDefinition {
                     Severity = $Severity
                     Rule = $Rule
                     Message = $Message
+                    Line = $Line
+                    Column = $Column
                 })
         }
 
@@ -687,7 +1716,7 @@ function Test-LdoLogicAppDefinition {
         }
 
         $declaredNames = @()
-        if ($null -ne $export.Declarations) { $declaredNames = @($export.Declarations.PSObject.Properties.Name) }
+        if ($null -ne $export.Declarations) { $declaredNames = @($export.Declarations.PSObject.Properties | ForEach-Object { $_.Name }) }
 
         foreach ($supplied in $SuppliedParameter) {
             if ($declaredNames -notcontains $supplied) {
@@ -708,7 +1737,7 @@ function Test-LdoLogicAppDefinition {
 
         $triggerNames = @()
         if ((Test-LdoLogicAppMember -InputObject $export.Definition -Name 'triggers') -and $null -ne $export.Definition.triggers) {
-            $triggerNames = @($export.Definition.triggers.PSObject.Properties.Name)
+            $triggerNames = @($export.Definition.triggers.PSObject.Properties | ForEach-Object { $_.Name })
         }
 
         if ($triggerNames.Count -eq 0) {
@@ -723,10 +1752,17 @@ function Test-LdoLogicAppDefinition {
 
         $hasActions = $false
         if ((Test-LdoLogicAppMember -InputObject $export.Definition -Name 'actions') -and $null -ne $export.Definition.actions) {
-            $hasActions = @($export.Definition.actions.PSObject.Properties.Name).Count -gt 0
+            $hasActions = @($export.Definition.actions.PSObject.Properties).Count -gt 0
         }
         if (-not $hasActions) {
             & $addFinding 'Warning' 'NoActions' 'the definition has no actions, so this workflow does nothing when it runs.'
+        }
+
+        $read = Read-LdoLogicAppDefinition -Export $export
+        $problems = @(Get-LdoLogicAppExpressionProblem -Read $read)
+        if ($null -ne $rules) { $problems += @(Get-LdoLogicAppSchemaProblem -Read $read -Schema $rules) }
+        foreach ($problem in $problems) {
+            & $addFinding $problem.Severity $problem.Rule $problem.Message $problem.Line $problem.Column
         }
 
         $errorCount = @($findings | Where-Object { $_.Severity -eq 'Error' }).Count
@@ -767,6 +1803,10 @@ function Assert-LdoLogicAppDefinition {
     .PARAMETER CallbackTriggerName
         A trigger expected to be callable.
 
+    .PARAMETER Schema
+        Check the definition against Logic Apps' workflow definition schema too (see
+        Test-LdoLogicAppDefinition -Schema).
+
     .PARAMETER TreatWarningsAsErrors
         Throw on warning-severity findings too.
 
@@ -794,6 +1834,8 @@ function Assert-LdoLogicAppDefinition {
 
         [string]$CallbackTriggerName,
 
+        [switch]$Schema,
+
         [switch]$TreatWarningsAsErrors
     )
 
@@ -801,6 +1843,7 @@ function Assert-LdoLogicAppDefinition {
         $forward = @{
             SuppliedParameter = $SuppliedParameter
             ConnectionName = $ConnectionName
+            Schema = $Schema
             Detailed = $true
         }
         if ($PSBoundParameters.ContainsKey('CallbackTriggerName')) { $forward['CallbackTriggerName'] = $CallbackTriggerName }
@@ -823,7 +1866,10 @@ function Assert-LdoLogicAppDefinition {
             })
 
         if ($fatal.Count -gt 0) {
-            $detail = ($fatal | ForEach-Object { "  [$($_.Severity)] $($_.Rule): $($_.Message)" }) -join [Environment]::NewLine
+            $detail = ($fatal | ForEach-Object {
+                    $where = if ($null -ne $_.Line) { "line $($_.Line), column $($_.Column): " } else { '' }
+                    "  [$($_.Severity)] $($_.Rule): $where$($_.Message)"
+                }) -join [Environment]::NewLine
             throw "Logic App definition '$source' failed validation with $($fatal.Count) finding(s):$([Environment]::NewLine)$detail"
         }
 
@@ -1737,6 +2783,8 @@ function Compare-LdoLogicAppDefinition {
 Export-ModuleMember -Function `
     'ConvertFrom-LdoLogicAppExport', `
     'Get-LdoLogicAppParameterStatus', `
+    'Get-LdoLogicAppSchema', `
+    'Test-LdoLogicAppExpression', `
     'Test-LdoLogicAppDefinition', `
     'Assert-LdoLogicAppDefinition', `
     'Test-LdoLogicAppDeployment', `

@@ -12,6 +12,7 @@ BeforeDiscovery {
     $script:expandCases = @(Get-SharedCase json | Where-Object { [string]::Equals($_.Case.kind, 'expand') })
     $script:pathCases = @(Get-SharedCase paths)
     $script:mergeCases = @(Get-SharedCase merge)
+    $script:patchCases = @(Get-SharedCase json-patch)
     $script:schemaCases = @(Get-SharedCase json-schema | Where-Object { $_.Case.Contains('json') })
     $script:refusalCases = @(Get-SharedCase json-schema | Where-Object { $_.Case.Contains('refused') })
 }
@@ -100,7 +101,7 @@ BeforeAll {
 }
 
 Describe 'Json module surface' {
-    It 'exports <_>' -ForEach @('ConvertFrom-LdoJson', 'Repair-LdoJson', 'Test-LdoJson', 'Get-LdoJsonValue', 'Merge-LdoJson', 'Read-LdoJsonSchema') {
+    It 'exports <_>' -ForEach @('ConvertFrom-LdoJson', 'Repair-LdoJson', 'Test-LdoJson', 'Get-LdoJsonValue', 'Merge-LdoJson', 'Read-LdoJsonSchema', 'Invoke-LdoJsonPatch', 'Get-LdoJsonPlace') {
         Get-Command $_ -Module LibreDevOpsHelpers -ErrorAction SilentlyContinue | Should -Not -BeNullOrEmpty
     }
 }
@@ -525,6 +526,95 @@ Describe 'Get-LdoJsonValue' {
 
     It 'reaches inside JSON held in a string with -Expand' {
         Get-LdoJsonValue -Content '{"d": "{\"x\": 1}"}' -Field 'd.x' -Expand | Should -Be 1
+    }
+}
+
+Describe 'Get-LdoJsonPlace' {
+    It 'places each value, and each key, at its line and column' {
+        $places = Get-LdoJsonPlace -Content "{`n  `"a`": [1, {`"b`": `"x`"}]`n}"
+        $places.At(@('a', 1, 'b'), $false) | Should -Be @(2, 18)
+        $places.At(@('a', 1, 'b'), $true) | Should -Be @(2, 13)
+        $places.At(@('a', 0), $true) | Should -Be @(2, 9) # a list item's key is the item
+        $places.At(@(), $false) | Should -Be @(1, 1)
+    }
+
+    It 'gives nothing for a path the text does not have' {
+        $places = Get-LdoJsonPlace -Content '{"a": [1]}'
+        $places.At(@('b'), $false) | Should -BeNullOrEmpty
+        $places.At(@('a', 1), $false) | Should -BeNullOrEmpty
+    }
+
+    It 'places in each document of several' {
+        $places = Get-LdoJsonPlace -Content "{`"a`": 1}`n{`"a`": 2}"
+        $places.At(@('a'), $false, 1) | Should -Be @(2, 7)
+    }
+
+    It 'counts a pair of surrogates as one column, and no byte order mark' {
+        $places = Get-LdoJsonPlace -Content "`u{FEFF}{`"e`": `"`u{1F600}`", `"f`": 1}"
+        $places.At(@('f'), $false) | Should -Be @(1, 17)
+    }
+
+    It 'refuses text that is not JSON, saying where' {
+        { Get-LdoJsonPlace -Content '{"a": }' } | Should -Throw '*line 1, column 7*'
+    }
+}
+
+Describe 'Invoke-LdoJsonPatch' {
+    # The shared cases, each patch given already read; a refused patch, and a patch that
+    # applies, both leave the document given as it was.
+    It '<Name>' -ForEach $patchCases {
+        $before = ConvertTo-Shape $Case.document
+        if ($Case.Contains('refused')) {
+            $thrown = { Invoke-LdoJsonPatch -InputObject $Case.document -Patch $Case.patch } | Should -Throw -PassThru
+            $thrown.Exception.Message | Should -BeExactly $Case.refused
+            $thrown.Exception.Hint | Should -BeExactly $Case.hint
+        }
+        else {
+            $patched = Invoke-LdoJsonPatch -InputObject $Case.document -Patch $Case.patch
+            ConvertTo-Shape $patched | Should -BeExactly (ConvertTo-Shape $Case.result)
+        }
+        ConvertTo-Shape $Case.document | Should -BeExactly $before
+    }
+
+    Context 'files and the pipeline' {
+        BeforeAll {
+            $folder = Join-Path $TestDrive 'patch'
+            New-Item -ItemType Directory -Path $folder -Force | Out-Null
+            $rule = Join-Path $folder 'rule.json'
+            Set-Content -LiteralPath $rule -Value '{"name": "rule", "tags": ["a"], "severity": "Low"}'
+            $changes = Join-Path $folder 'prod.patch.json'
+            Set-Content -LiteralPath $changes -Value '[{"op": "test", "path": "/severity", "value": "Low"}, {"op": "add", "path": "/tags/-", "value": "prod"}]'
+        }
+
+        It 'reads the document and the changes from files' {
+            $patched = Invoke-LdoJsonPatch -Path $rule -PatchPath $changes
+            $patched.tags -join ',' | Should -BeExactly 'a,prod'
+            $patched.severity | Should -BeExactly 'Low'
+        }
+
+        It 'patches each document piped to it, hashtables and ConvertFrom-Json objects too' {
+            $patch = @(@{ op = 'replace'; path = '/severity'; value = 'High' })
+            $patched = @(@{ severity = 'Low' }, ('{"severity": "Medium"}' | ConvertFrom-Json)) | Invoke-LdoJsonPatch -Patch $patch
+            $patched.Count | Should -Be 2
+            $patched | ForEach-Object { $_['severity'] | Should -BeExactly 'High' }
+        }
+
+        It 'gives a document that is a list back whole' {
+            $patched = Invoke-LdoJsonPatch -InputObject @(1, 2) -Patch @(@{ op = 'add'; path = '/0'; value = 0 })
+            ConvertTo-Shape $patched | Should -BeExactly '[n:0,n:1,n:2]'
+        }
+
+        It 'refuses -Patch with -PatchPath, and neither' {
+            { Invoke-LdoJsonPatch -Path $rule -Patch @() -PatchPath $changes } | Should -Throw '*one of them*'
+            { Invoke-LdoJsonPatch -Path $rule } | Should -Throw '*one of them*'
+        }
+
+        It 'refuses a file holding more than one document' {
+            $lines = Join-Path $folder 'two.json'
+            Set-Content -LiteralPath $lines -Value "{`"a`": 1}`n{`"a`": 2}"
+            { Invoke-LdoJsonPatch -Path $lines -PatchPath $changes } | Should -Throw '*holds 2 documents*'
+            { Invoke-LdoJsonPatch -Path $rule -PatchPath $lines } | Should -Throw '*holds 2 documents*'
+        }
     }
 }
 
