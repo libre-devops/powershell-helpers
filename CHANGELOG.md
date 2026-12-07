@@ -2,7 +2,7 @@
 
 All notable changes to LibreDevOpsHelpers are recorded here.
 
-## Unreleased
+## 3.1.0
 
 ### Added
 - A Json module, the twin of the ldo CLI's `ldo json` commands: `ConvertFrom-LdoJson`,
