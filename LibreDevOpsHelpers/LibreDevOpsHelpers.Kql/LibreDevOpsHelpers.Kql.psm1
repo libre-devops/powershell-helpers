@@ -533,8 +533,9 @@ function Test-LdoDetectionRuleFile {
     .DESCRIPTION
         The per-file gate behind Invoke-LdoDetectionGate. The file must parse as YAML;
         when a schema is supplied it must satisfy it (Test-Json); its query must parse
-        as KQL offline; and with -Remote it must also run clean against the tenant's
-        advanced hunting schema. Every failure is logged with the file named; the result
+        as KQL offline, and a continuous rule's keep within the limits for running
+        continuously (Test-LdoDetectionRule); and with -Remote it must also run clean
+        against the tenant's advanced hunting schema. Every failure is logged with the file named; the result
         is a single boolean.
 
     .PARAMETER Path
@@ -630,7 +631,14 @@ function Test-LdoDetectionRuleFile {
     if (-not $parsed) {
         $ok = $false
     }
-    elseif ($Remote) {
+    else {
+        # A continuous rule must also keep within the limits for running continuously.
+        foreach ($note in @((Get-LdoDetectionRuleCheck -Path $Path).Notes)) {
+            Write-LdoLog -Level ERROR -Message "Detection rule: ${Path}:$($note.Line):$($note.Column): $($note.Message)"
+            $ok = $false
+        }
+    }
+    if ($parsed -and $Remote) {
         if (-not (Test-LdoDefenderHuntingQuery -Query $query -Timespan $Timespan -ApiVersion $HuntingApiVersion -AppendTake:$AppendTake -SourceLabel $Path)) {
             $ok = $false
         }
@@ -720,6 +728,351 @@ function Invoke-LdoDetectionGate {
     }
 
     Write-LdoLog -Level SUCCESS -Message "Detection gate: all $($files.Count) rule file(s) passed."
+}
+
+# Continuous (NRT) rules -------------------------------------------------------------------------
+# Microsoft's lists, as https://learn.microsoft.com/defender-xdr/custom-detection-rules and
+# https://learn.microsoft.com/azure/azure-monitor/essentials/data-collection-transformations-structure
+# give them in December 2026: Defender's tables, not Sentinel's. The ldo CLI's
+# detections.continuous holds the same lists, and the shared detection-continuous.json pins both.
+$script:ContinuousTables = @(
+    'AlertEvidence', 'CloudAppEvents', 'DeviceEvents', 'DeviceFileCertificateInfo', 'DeviceFileEvents',
+    'DeviceImageLoadEvents', 'DeviceInfo', 'DeviceLogonEvents', 'DeviceNetworkEvents', 'DeviceNetworkInfo',
+    'DeviceProcessEvents', 'DeviceRegistryEvents', 'EmailAttachmentInfo', 'EmailEvents',
+    'EmailPostDeliveryEvents', 'EmailUrlInfo', 'IdentityDirectoryEvents', 'IdentityLogonEvents',
+    'IdentityQueryEvents', 'UrlClickEvents'
+)
+# The tabular operators that act on one row: print and datatable are on Microsoft's list too, but
+# each starts a query, and a continuous rule starts with its table.
+$script:ContinuousOperators = @('where', 'extend', 'project', 'parse', 'parse-kv', 'project-away', 'project-rename')
+$script:ContinuousFunctions = @(
+    # Bitwise and conversion.
+    'binary_and', 'binary_or', 'binary_not', 'binary_shift_left', 'binary_shift_right', 'binary_xor',
+    'tobool', 'todatetime', 'todouble', 'toreal', 'toguid', 'tohex', 'toint', 'tolong', 'tostring', 'totimespan',
+    # Dates and times.
+    'ago', 'datetime_add', 'datetime_diff', 'datetime_part', 'dayofmonth', 'dayofweek', 'dayofyear',
+    'endofday', 'endofmonth', 'endofweek', 'endofyear', 'getmonth', 'monthofyear', 'getyear', 'hourofday',
+    'make_datetime', 'make_timespan', 'now', 'startofday', 'startofmonth', 'startofweek', 'startofyear',
+    'weekofyear',
+    # Dynamic values and arrays, and addresses.
+    'array_concat', 'array_length', 'bag_merge', 'bag_remove_keys', 'pack', 'pack_all', 'pack_array',
+    'parse_json', 'parse_xml', 'zip', 'ipv4_is_in_range', 'ipv4_is_match', 'ipv4_is_private', 'parse_ipv4',
+    'parse_ipv6',
+    # Arithmetic and conditions. Microsoft lists iif, and its own example writes iff: the two are one
+    # function.
+    'abs', 'bin', 'floor', 'ceiling', 'exp', 'exp10', 'exp2', 'isfinite', 'isinf', 'isnan', 'log', 'log10',
+    'log2', 'pow', 'round', 'sign', 'case', 'iif', 'iff', 'max_of', 'min_of',
+    # Strings and types; columnifexists is listed among the operators.
+    'base64_encodestring', 'base64_decodestring', 'countof', 'extract', 'extract_all', 'indexof', 'isempty',
+    'isnotempty', 'replace', 'split', 'strcat', 'strcat_delim', 'strlen', 'substring', 'tolower', 'toupper',
+    'hash_sha256', 'gettype', 'isnotnull', 'isnull', 'columnifexists'
+)
+# Kusto's operators that are not on the list, and what to write instead.
+$script:ContinuousInstead = [ordered]@{
+    'has_any' = 'has ... or has ...'
+    'has_all' = 'has ... and has ...'
+    'in~' = '=~ ... or =~ ..., or tolower(...) in (...)'
+    '!in~' = '!~ ... and !~ ..., or tolower(...) !in (...)'
+    'hasprefix' = 'startswith'
+    '!hasprefix' = '!startswith'
+    'hasprefix_cs' = 'startswith_cs'
+    '!hasprefix_cs' = '!startswith_cs'
+    'hassuffix' = 'endswith'
+    '!hassuffix' = '!endswith'
+    'hassuffix_cs' = 'endswith_cs'
+    '!hassuffix_cs' = '!endswith_cs'
+    'between' = '>= ... and <= ...'
+    '!between' = '< ... or > ...'
+}
+# EmailEvents runs continuously without these two columns.
+$script:ContinuousEmailColumns = @('LatestDeliveryAction', 'LatestDeliveryLocation')
+
+function New-LdoKqlContinuousProblem {
+    # Internal: a problem Offset characters into a query.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '',
+        Justification = 'It builds an object and changes nothing.')]
+    [OutputType([pscustomobject])]
+    param([int]$Offset, [string]$Rule, [string]$Message)
+
+    [pscustomobject]@{ Offset = $Offset; Rule = $Rule; Message = $Message }
+}
+
+function Get-LdoKqlQueryStatement {
+    # Internal: the query's statements, by their first tokens, and the one that is the query: the
+    # first that is not a let, set or other, as the ldo CLI decides.
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)][Kusto.Language.KustoCode]$Code)
+
+    $firsts = [System.Collections.Generic.List[object]]::new()
+    foreach ($separated in $Code.Syntax.Statements) {
+        $first = $separated.Element.GetFirstToken()
+        if ($first -and "$($first.Kind)" -ne 'EndOfTextToken') { $firsts.Add($first) }
+    }
+    $query = $firsts | Where-Object { $_.Text -notin 'let', 'set', 'declare', 'alias', 'restrict' } | Select-Object -First 1
+    [pscustomobject]@{ Firsts = $firsts.ToArray(); Query = $query }
+}
+
+function Find-LdoKqlSourceProblem {
+    # Internal: a let before the query, and a query that does not start with a table on the list:
+    # the Terraform module, too, reads the table from the text before the first |.
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)][pscustomobject]$Statements)
+
+    foreach ($first in @($Statements.Firsts | Where-Object { $_.Text -ceq 'let' })) {
+        New-LdoKqlContinuousProblem -Offset $first.TextStart -Rule 'continuous-let' -Message 'let: a continuous rule starts with its one table, so write the value into the query instead'
+    }
+    $table = $Statements.Query
+    if ($table -and $table.Text -cnotin $script:ContinuousTables) {
+        New-LdoKqlContinuousProblem -Offset $table.TextStart -Rule 'continuous-table' -Message "$($table.Text) is not one of the tables a continuous rule can read: put the rule on a schedule (frequency: PT1H) instead"
+    }
+}
+
+function Find-LdoKqlOperatorProblem {
+    # Internal: each operator off the list, after a | or opening a bracketed sub-query (mv-apply's
+    # on (summarize ...)), but not one starting the query, which is no table; and each function off
+    # the list, toscalar and materialize included.
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Nodes)
+
+    $allowed = $script:ContinuousOperators -join ', '
+    foreach ($node in $Nodes) {
+        if ($node -is [Kusto.Language.Syntax.QueryOperator]) {
+            $first = $node.GetFirstToken()
+            $before = $first.GetPreviousToken()
+            if ($before -and "$($before.Kind)" -in 'BarToken', 'OpenParenToken' -and $first.Text -cnotin $script:ContinuousOperators) {
+                New-LdoKqlContinuousProblem -Offset $first.TextStart -Rule 'continuous-operator' -Message "$($first.Text) is not one of the operators a continuous rule may use: $allowed"
+            }
+            continue
+        }
+        $name = $null
+        if ($node -is [Kusto.Language.Syntax.FunctionCallExpression]) { $name = $node.Name.SimpleName; $at = $node.Name.TextStart }
+        elseif ($node -is [Kusto.Language.Syntax.ToScalarExpression] -or $node -is [Kusto.Language.Syntax.MaterializeExpression]) {
+            $name = $node.GetFirstToken().Text; $at = $node.TextStart
+        }
+        if ($name -and $name -cnotin $script:ContinuousFunctions) {
+            New-LdoKqlContinuousProblem -Offset $at -Rule 'continuous-function' -Message "$name() is not one of the functions a continuous rule may use"
+        }
+    }
+}
+
+function Find-LdoKqlTokenProblem {
+    # Internal: the operators to write another way, comments, a regular expression that is not a
+    # quoted string written after matches regex, and EmailEvents' two latest delivery columns.
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Tokens,
+        [AllowEmptyString()][string]$Table
+    )
+
+    $found = [System.Collections.Generic.List[object]]::new()
+    $comments = [System.Collections.Generic.List[object]]::new()
+    $regexes = [System.Collections.Generic.List[object]]::new()
+    $columns = [System.Collections.Generic.List[object]]::new()
+    for ($i = 0; $i -lt $Tokens.Count; $i++) {
+        $token = $Tokens[$i]
+        $kind = "$($token.Kind)"
+        if ($kind.EndsWith('Keyword') -and $script:ContinuousInstead.Contains($token.Text)) {
+            $found.Add((New-LdoKqlContinuousProblem -Offset $token.TextStart -Rule 'continuous-operator' -Message "$($token.Text) is not one of the operators a continuous rule may use: write $($script:ContinuousInstead[$token.Text]) instead"))
+        }
+        foreach ($comment in [regex]::Matches($token.Trivia, '//[^\r\n]*')) {
+            $comments.Add((New-LdoKqlContinuousProblem -Offset ($token.TriviaStart + $comment.Index) -Rule 'continuous-comment' -Message 'a continuous rule may hold no comments: say it in the rule''s description instead'))
+        }
+        $next = if ($i + 1 -lt $Tokens.Count) { $Tokens[$i + 1] }
+        if ($kind -eq 'MatchesRegexKeyword' -and $next) {
+            if ("$($next.Kind)" -ne 'StringLiteralToken') {
+                $regexes.Add((New-LdoKqlContinuousProblem -Offset $next.TextStart -Rule 'continuous-regex' -Message 'a continuous rule''s regular expression is written in the query, as a quoted string'))
+            }
+            elseif ($next.Text -match '^[hH]?@') {
+                $regexes.Add((New-LdoKqlContinuousProblem -Offset $next.TextStart -Rule 'continuous-regex' -Message 'write the regular expression quoted, each backslash doubled ("\\d" for \d), not verbatim (@"..."), as Microsoft asks of a continuous rule'))
+            }
+        }
+        if ($Table -ceq 'EmailEvents' -and $kind -eq 'IdentifierToken' -and $token.Text -cin $script:ContinuousEmailColumns) {
+            $columns.Add((New-LdoKqlContinuousProblem -Offset $token.TextStart -Rule 'continuous-column' -Message "a continuous rule cannot read EmailEvents' $($token.Text)"))
+        }
+    }
+    # In the ldo CLI's order, so that two problems at one place come out alike.
+    $found; $comments; $regexes; $columns
+}
+
+function Get-LdoKqlContinuousProblem {
+    # Internal: everything in Query a continuous rule may not do, in order, each placed by its line
+    # and position in the query (both from 1), as the ldo CLI's detections.continuous places it.
+    # Kusto.Language must be loaded (Install-LdoKustoLanguage).
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Query)
+
+    $code = [Kusto.Language.KustoCode]::Parse($Query)
+    $nodes = [System.Collections.Generic.List[object]]::new()
+    $tokens = [System.Collections.Generic.List[object]]::new()
+    $code.Syntax.WalkElements([System.Action[Kusto.Language.Syntax.SyntaxElement]] { param($element) $nodes.Add($element) })
+    $code.Syntax.WalkTokens([System.Action[Kusto.Language.Syntax.SyntaxToken]] { param($token) $tokens.Add($token) })
+    $statements = Get-LdoKqlQueryStatement -Code $code
+    $table = if ($statements.Query) { $statements.Query.Text } else { '' }
+
+    $found = @(
+        Find-LdoKqlSourceProblem -Statements $statements
+        Find-LdoKqlOperatorProblem -Nodes $nodes.ToArray()
+        Find-LdoKqlTokenProblem -Tokens $tokens.ToArray() -Table $table
+    )
+    foreach ($problem in @($found | Sort-Object -Property Offset -Stable)) {
+        $before = $Query.Substring(0, [Math]::Min($problem.Offset, $Query.Length))
+        $line = $before.Split("`n").Count
+        $column = $before.Length - $before.LastIndexOf("`n")
+        New-LdoDetectionRuleNote -Line $line -Column $column -Rule $problem.Rule -Message $problem.Message
+    }
+}
+
+function Get-LdoDetectionRuleCheck {
+    # Internal: what checking one rule file finds, as the ldo CLI's detections.continuous
+    # check_rule: whether it runs continuously, and each problem placed at its line and column in
+    # the file. A file that cannot be read as a rule is one problem, said as Test-LdoYaml says it.
+    # Kusto.Language must be loaded (Install-LdoKustoLanguage).
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)][string]$Path)
+
+    $result = [pscustomobject]@{ Continuous = $false; Notes = @() }
+    try {
+        $text = [System.IO.File]::ReadAllText($Path, [System.Text.UTF8Encoding]::new($false, $true))
+    }
+    catch {
+        $result.Notes = @(New-LdoDetectionRuleNote -Line 1 -Column 1 -Rule 'rule-file' -Message $_.Exception.Message)
+        return $result
+    }
+    $unreadable = @(Test-LdoYaml -Content $text | Where-Object Severity -EQ 'error') | Select-Object -First 1
+    if ($unreadable) {
+        $result.Notes = @(New-LdoDetectionRuleNote -Line $unreadable.Line -Column $unreadable.Column -Rule 'rule-file' -Message $unreadable.Message)
+        return $result
+    }
+    $frequency = @(Get-LdoDetectionRuleValue -Text $text -Field frequency)
+    if (-not ($frequency.Count -eq 1 -and $frequency[0] -is [string] -and $frequency[0].Trim().ToUpperInvariant() -ceq 'PT0S')) {
+        return $result
+    }
+    $result.Continuous = $true
+    $query = @(Get-LdoDetectionRuleValue -Text $text -Field query)
+    if (-not ($query.Count -eq 1 -and $query[0] -is [string] -and $query[0].Trim())) {
+        $key = Get-LdoYamlKeyLine -Text $text -Key 'frequency'
+        $result.Notes = @(New-LdoDetectionRuleNote -Line $key -Column 1 -Rule 'rule-query' -Message 'the rule runs continuously, and has no query to check')
+        return $result
+    }
+    $source = Get-LdoKqlQuerySource -Text $text -Query $query[0]
+    $lines = $query[0].Split("`n").Count
+    $result.Notes = @(foreach ($found in @(Get-LdoKqlContinuousProblem -Query $query[0])) {
+            if ($null -ne $source.Block -and $found.Line -ge 1 -and $found.Line -le $lines) {
+                New-LdoDetectionRuleNote -Line ($source.Block[0] + $found.Line) -Column ($source.Block[1] + $found.Column) -Rule $found.Rule -Message $found.Message
+            }
+            else {
+                New-LdoDetectionRuleNote -Line $source.Line -Column $source.Column -Rule $found.Rule -Message "$($found.Message) (line $($found.Line), position $($found.Column) of the query)"
+            }
+        })
+    return $result
+}
+
+function Get-LdoDetectionRuleValue {
+    # Internal: a rule's top-level Field, read as YAML 1.2 reads it; nothing when the rule has no
+    # such key, or is not a mapping.
+    [OutputType([object])]
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Text, [Parameter(Mandatory)][string]$Field)
+
+    try {
+        Get-LdoYamlValue -Content $Text -Field $Field
+    }
+    catch {
+        if ($_.Exception.Message -notmatch '^nothing at ') { throw }
+    }
+}
+
+function New-LdoDetectionRuleNote {
+    # Internal: one problem, placed by its line and column in a query or a rule file.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '',
+        Justification = 'It builds an object and changes nothing.')]
+    [OutputType([pscustomobject])]
+    param([int]$Line, [int]$Column, [string]$Rule, [string]$Message)
+
+    [pscustomobject]@{ Line = $Line; Column = $Column; Severity = 'error'; Rule = $Rule; Message = $Message }
+}
+
+function Get-LdoYamlKeyLine {
+    # Internal: the line of a top-level Key in a rule's text, the last when it is given twice, as a
+    # reader keeps the last; 1 when it is not there.
+    [OutputType([int])]
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Text, [Parameter(Mandatory)][string]$Key)
+
+    $lines = $Text -split '\r\n|\r|\n'
+    $found = 1
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -match "^$([regex]::Escape($Key))[ \t]*:(?=[ \t]|$)") { $found = $i + 1 }
+    }
+    return $found
+}
+
+function Test-LdoDetectionRule {
+    <#
+    .SYNOPSIS
+        Checks custom detection rules offline: each continuous (NRT) rule against the limits
+        Defender runs a rule continuously within.
+
+    .DESCRIPTION
+        A continuous rule (frequency: PT0S, near real time) runs on each event as it arrives, so
+        Defender runs one only when its query works on one event at a time. Microsoft lists the
+        limits, and each is checked here, reading the query with Kusto.Language: one table from
+        its list, read first, as the Terraform module also requires (so no let before it); only
+        the operators where, extend, project, parse, parse-kv, project-away and project-rename,
+        and the functions Azure Monitor's transformations allow (so no summarize, join or union,
+        and no has_any, has_all or in~, with what to write instead); no comments; a regular
+        expression written in the query as a quoted string, not verbatim (@"..."); and not
+        EmailEvents' LatestDeliveryLocation or LatestDeliveryAction.
+
+        Each problem is returned, and logged as an error, with its file, line and column. A rule
+        on a schedule may use all of KQL and is not checked. Nothing signs in.
+
+        The twin of the ldo CLI's ldo xdr detections check: both meet the same shared cases.
+        Test-LdoDetectionRuleFile, and so Invoke-LdoDetectionGate, fail a rule with a problem
+        here as well.
+
+    .PARAMETER Path
+        Rule files, or folders of them (every .yaml and .yml file under each).
+
+    .EXAMPLE
+        Test-LdoDetectionRule -Path ./rules | Format-Table -AutoSize
+
+    .EXAMPLE
+        if (Test-LdoDetectionRule -Path ./rules/endpoint) { throw 'a continuous rule would not run continuously' }
+
+    .OUTPUTS
+        System.Management.Automation.PSCustomObject: File, Line, Column, Severity, Rule and
+        Message for each problem.
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory, Position = 0)][ValidateNotNullOrEmpty()][string[]]$Path
+    )
+
+    Install-LdoKustoLanguage | Out-Null
+    $files = foreach ($item in $Path) {
+        if (-not (Test-Path -LiteralPath $item)) { throw "Test-LdoDetectionRule: $item does not exist; name rule files or a folder of them." }
+        if (Test-Path -LiteralPath $item -PathType Container) {
+            Get-ChildItem -LiteralPath $item -Recurse -File | Where-Object { $_.Extension -in '.yaml', '.yml' } |
+                Sort-Object FullName | ForEach-Object { Join-Path $item ([System.IO.Path]::GetRelativePath((Resolve-Path -LiteralPath $item).ProviderPath, $_.FullName)) }
+        }
+        else { $item }
+    }
+    $files = @($files | Select-Object -Unique)
+    if ($files.Count -eq 0) { throw 'Test-LdoDetectionRule: there are no rule files to check; name rule files or a folder of them.' }
+
+    $continuous = 0
+    $errors = 0
+    foreach ($file in $files) {
+        $check = Get-LdoDetectionRuleCheck -Path $file
+        if ($check.Continuous) { $continuous++ }
+        foreach ($note in $check.Notes) {
+            $errors++
+            Write-LdoLog -Level ERROR -Message "Detection rule: ${file}:$($note.Line):$($note.Column): $($note.Message)"
+            [pscustomobject]@{ File = $file; Line = $note.Line; Column = $note.Column; Severity = $note.Severity; Rule = $note.Rule; Message = $note.Message }
+        }
+    }
+    $level = if ($errors) { 'ERROR' } else { 'SUCCESS' }
+    Write-LdoLog -Level $level -Message "Detection rules: $($files.Count) rule file(s), $continuous continuous: $errors error(s)."
 }
 
 function Get-LdoCustomDetectionRule {

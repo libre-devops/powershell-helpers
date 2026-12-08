@@ -9,6 +9,12 @@ BeforeDiscovery {
 
     $script:yamlReady = [bool](Get-Command yq -ErrorAction SilentlyContinue) -or
     [bool](Get-Module -ListAvailable powershell-yaml)
+
+    # The shared cases (tests/shared, copied from ldo-cli): ldo xdr detections check finds the
+    # same problems in a continuous rule, at the same places, in the same words.
+    $continuous = ConvertFrom-LdoJson -Path (Join-Path $PSScriptRoot 'shared' 'detection-continuous.json')
+    $script:continuousQueries = @(foreach ($case in $continuous.cases) { @{ Name = $case.name; Case = $case } })
+    $script:continuousRules = @(foreach ($case in $continuous.rules) { @{ Name = $case.name; Case = $case } })
 }
 
 BeforeAll {
@@ -19,7 +25,7 @@ BeforeAll {
 Describe 'Kql module surface' {
     It 'exports the expected commands' -ForEach @(
         'Install-LdoKustoLanguage', 'Test-LdoKqlSyntax', 'Test-LdoDefenderHuntingQuery',
-        'ConvertFrom-LdoYaml', 'Test-LdoDetectionRuleFile', 'Invoke-LdoDetectionGate'
+        'ConvertFrom-LdoYaml', 'Test-LdoDetectionRuleFile', 'Invoke-LdoDetectionGate', 'Test-LdoDetectionRule'
     ) {
         Get-Command $_ -ErrorAction SilentlyContinue | Should -Not -BeNullOrEmpty
     }
@@ -298,6 +304,105 @@ alert:
     It 'throws when the schema file is missing' {
         { Test-LdoDetectionRuleFile -Path $script:good -SchemaPath (Join-Path $TestDrive 'nope.json') } |
             Should -Throw '*schema file not found*'
+    }
+
+    It 'fails a continuous rule outside the limits, logging each problem at its place' {
+        $file = Join-Path $TestDrive 'continuous.yaml'
+        Set-Content -Path $file -Value "display_name: c`nfrequency: PT0S`nquery: |`n  EmailEvents`n  | take 1"
+        InModuleScope LibreDevOpsHelpers.Kql -Parameters @{ file = $file } {
+            param($file)
+            Mock Write-LdoLog {}
+            Test-LdoDetectionRuleFile -Path $file | Should -BeFalse
+            Should -Invoke Write-LdoLog -ParameterFilter { $Level -eq 'ERROR' -and $Message -like "Detection rule: ${file}:5:5: take is not one of the operators*" }
+        }
+    }
+
+    It 'passes a continuous rule within the limits' {
+        (Get-Content -Raw $script:good) -replace 'PT1H', 'PT0S' | Set-Content -Path $script:good
+        Test-LdoDetectionRuleFile -Path $script:good | Should -BeTrue
+    }
+}
+
+Describe 'Continuous rules: the shared cases' -Skip:(-not $kustoReady) {
+
+    It 'finds what ldo finds in <Name>' -ForEach $continuousQueries {
+        InModuleScope LibreDevOpsHelpers.Kql -Parameters @{ case = $Case } {
+            param($case)
+            $found = @(Get-LdoKqlContinuousProblem -Query $case.query | ForEach-Object { , @($_.Line, $_.Column, $_.Severity, $_.Rule, $_.Message) })
+            ($found | ConvertTo-Json -Depth 3 -Compress) | Should -BeExactly (@($case.notes) | ConvertTo-Json -Depth 3 -Compress)
+        }
+    }
+
+    It 'checks the rule file <Name> as ldo does' -ForEach $continuousRules {
+        $file = Join-Path $TestDrive 'rule.yaml'
+        [System.IO.File]::WriteAllText($file, $Case.rule)
+        InModuleScope LibreDevOpsHelpers.Kql -Parameters @{ case = $Case; file = $file } {
+            param($case, $file)
+            $check = Get-LdoDetectionRuleCheck -Path $file
+            $check.Continuous | Should -Be $case.continuous
+            $found = @($check.Notes | ForEach-Object { , @($_.Line, $_.Column, $_.Severity, $_.Rule, $_.Message) })
+            ($found | ConvertTo-Json -Depth 3 -Compress) | Should -BeExactly (@($case.notes) | ConvertTo-Json -Depth 3 -Compress)
+        }
+    }
+
+    It 'holds the lists ldo holds' {
+        $limits = (ConvertFrom-LdoJson -Path (Join-Path $PSScriptRoot 'shared' 'detection-continuous.json')).limits
+        InModuleScope LibreDevOpsHelpers.Kql -Parameters @{ limits = $limits } {
+            param($limits)
+            @($script:ContinuousTables | Sort-Object -CaseSensitive) | Should -BeExactly @($limits.tables)
+            @($script:ContinuousOperators) | Should -BeExactly @($limits.operators)
+            @($script:ContinuousFunctions | Sort-Object -CaseSensitive) | Should -BeExactly @($limits.functions)
+            @($script:ContinuousInstead.Keys) | Should -BeExactly @($limits.instead.Keys)
+            @($script:ContinuousInstead.Values) | Should -BeExactly @($limits.instead.Values)
+            @($script:ContinuousEmailColumns) | Should -BeExactly @($limits.email_columns)
+        }
+    }
+}
+
+Describe 'Test-LdoDetectionRule' -Skip:(-not $kustoReady) {
+
+    BeforeEach {
+        $script:rules = Join-Path $TestDrive ("rules-" + [guid]::NewGuid())
+        New-Item -ItemType Directory -Path (Join-Path $script:rules 'identity') | Out-Null
+        Set-Content -Path (Join-Path $script:rules 'identity' 'hourly.yaml') -Value "frequency: PT1H`nquery: |`n  IdentityInfo`n  | summarize count()"
+        Set-Content -Path (Join-Path $script:rules 'identity' 'within.yaml') -Value "frequency: PT0S`nquery: |`n  IdentityLogonEvents`n  | where ActionType == 'LogonFailed'"
+    }
+
+    It 'returns nothing for rules within the limits, and leaves a rule on a schedule alone' {
+        InModuleScope LibreDevOpsHelpers.Kql -Parameters @{ rules = $script:rules } {
+            param($rules)
+            Mock Write-LdoLog {}
+            Test-LdoDetectionRule -Path $rules | Should -BeNullOrEmpty
+            Should -Invoke Write-LdoLog -ParameterFilter { $Level -eq 'SUCCESS' -and $Message -eq 'Detection rules: 2 rule file(s), 1 continuous: 0 error(s).' }
+        }
+    }
+
+    It 'returns and logs each problem with its file, line and column' {
+        $file = Join-Path $script:rules 'identity' 'within.yaml'
+        Set-Content -Path $file -Value "frequency: PT0S`nquery: |`n  IdentityLogonEvents // logons`n  | where AccountUpn has_any ('a', 'b')"
+        InModuleScope LibreDevOpsHelpers.Kql -Parameters @{ rules = $script:rules; file = $file } {
+            param($rules, $file)
+            Mock Write-LdoLog {}
+            $found = @(Test-LdoDetectionRule -Path $rules)
+            $found | Should -HaveCount 2
+            $found[0].File | Should -Be $file
+            "$($found[0].Line):$($found[0].Column) $($found[0].Rule)" | Should -Be '3:23 continuous-comment'
+            "$($found[1].Line):$($found[1].Column) $($found[1].Rule)" | Should -Be '4:22 continuous-operator'
+            Should -Invoke Write-LdoLog -ParameterFilter { $Level -eq 'ERROR' -and $Message -like "Detection rule: ${file}:4:22: has_any is not one of the operators*" }
+            Should -Invoke Write-LdoLog -ParameterFilter { $Level -eq 'ERROR' -and $Message -eq 'Detection rules: 2 rule file(s), 1 continuous: 2 error(s).' }
+        }
+    }
+
+    It 'takes rule files as well as folders' {
+        $file = Join-Path $script:rules 'identity' 'hourly.yaml'
+        Set-Content -Path $file -Value "frequency: PT0S`nquery: |`n  IdentityInfo"
+        (Test-LdoDetectionRule -Path $file 6> $null).Rule | Should -Be 'continuous-table'
+    }
+
+    It 'refuses a path that does not exist, and a folder with no rules' {
+        { Test-LdoDetectionRule -Path (Join-Path $TestDrive 'nowhere') } | Should -Throw '*does not exist*'
+        $empty = New-Item -ItemType Directory -Path (Join-Path $TestDrive ("empty-" + [guid]::NewGuid()))
+        { Test-LdoDetectionRule -Path $empty.FullName } | Should -Throw '*there are no rule files to check*'
     }
 }
 

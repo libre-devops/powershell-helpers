@@ -305,6 +305,7 @@
         'Test-LdoAzurePowerShellConnection',
         'Test-LdoCommandOutputMatch',
         'Test-LdoDefenderHuntingQuery',
+        'Test-LdoDetectionRule',
         'Test-LdoDetectionRuleDeployment',
         'Test-LdoDetectionRuleFile',
         'Test-LdoGlab',

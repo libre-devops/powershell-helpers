@@ -4,6 +4,17 @@ All notable changes to LibreDevOpsHelpers are recorded here.
 
 ## Unreleased
 
+### Added
+- `Test-LdoDetectionRule`, the twin of the ldo CLI's `ldo xdr detections check`: each continuous
+  (NRT, `frequency: PT0S`) custom detection rule checked offline against the limits Defender runs
+  a rule continuously within, reading the query with Kusto.Language. One table from Microsoft's
+  list, read first; only the operators and functions of Azure Monitor's transformations (with what
+  to write instead of `has_any`, `has_all`, `in~` or `between`); no comments; regular expressions
+  as quoted strings; and not `EmailEvents`' latest delivery columns. Each problem is returned and
+  logged with its file, line and column. Both meet `tests/shared/detection-continuous.json`, and
+  agree finding for finding on every rule of the xdr-detections example repository and the
+  Terraform module's catalogue.
+
 ### Changed
 - `Test-LdoKqlSyntax` places each diagnostic at its line and column in its source
   (`KQL syntax: rules/endpoint/x.yaml:14:5: Query operator expected. (KS176)`), where it gave a
@@ -13,7 +24,8 @@ All notable changes to LibreDevOpsHelpers are recorded here.
   exactly, as `ldo xdr detections test` places the emulator's; one written another way is placed
   at its start, with the line and position in the query beside the code.
 - `Test-LdoDetectionRuleFile`, and so `Invoke-LdoDetectionGate`, give a rule's query errors at
-  their line and column in the rule's file.
+  their line and column in the rule's file, and fail a continuous rule outside the limits for
+  running continuously (`Test-LdoDetectionRule`).
 
 ## 3.2.0
 
