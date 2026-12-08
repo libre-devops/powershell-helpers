@@ -2,7 +2,7 @@
 
 All notable changes to LibreDevOpsHelpers are recorded here.
 
-## Unreleased
+## 3.3.0
 
 ### Added
 - `Test-LdoDetectionRule`, the twin of the ldo CLI's `ldo xdr detections check`: each continuous
