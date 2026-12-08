@@ -48,6 +48,116 @@ Describe 'Test-LdoKqlSyntax' -Skip:(-not $kustoReady) {
         Set-Content -Path $file -Value 'IdentityLogonEvents | project Timestamp, ReportId, AccountUpn'
         Test-LdoKqlSyntax -Path $file | Should -BeTrue
     }
+
+    It 'places each diagnostic at its line and column in the query' {
+        $first = @(Test-LdoKqlSyntax -Query "DeviceProcessEvents`n| wher FileName == 'x'" -PassThru)[0]
+        $first.Code | Should -Be 'KS176'
+        $first.Position | Should -Be 22
+        $first.Line | Should -Be 2
+        $first.Column | Should -Be 3
+    }
+
+    It 'places a diagnostic in a rule''s literal block at its line and column in the file' {
+        $file = Join-Path $TestDrive 'block.yaml'
+        Set-Content -Path $file -Value @'
+display_name: Fixture rule
+frequency: PT1H
+query: |
+  EmailEvents
+  | wher RecipientEmailAddress has "x"
+alert:
+  severity: low
+'@
+        InModuleScope LibreDevOpsHelpers.Kql -Parameters @{ file = $file } {
+            param($file)
+            Mock Write-LdoLog {}
+            $first = @(Test-LdoKqlSyntax -Path $file -PassThru)[0]
+            $first.Source | Should -Be $file
+            $first.Line | Should -Be 5
+            $first.Column | Should -Be 5
+            Should -Invoke Write-LdoLog -ParameterFilter { $Level -eq 'ERROR' -and $Message -ceq "KQL syntax: ${file}:5:5: Query operator expected. (KS176)" }
+        }
+    }
+
+    It 'maps a literal block whose query starts with a blank line' {
+        $file = Join-Path $TestDrive 'blank-first.yaml'
+        Set-Content -Path $file -Value "display_name: x`nquery: |-`n`n  EmailEvents`n  | wher x"
+        $first = @(Test-LdoKqlSyntax -Path $file -PassThru)[0]
+        $first.Line | Should -Be 5
+        $first.Column | Should -Be 5
+    }
+
+    It 'places a diagnostic in a rule''s query written another way at its start, with the place in the query' {
+        $file = Join-Path $TestDrive 'folded.yaml'
+        Set-Content -Path $file -Value "display_name: folded`nquery: >`n  EmailEvents`n  | wher x"
+        InModuleScope LibreDevOpsHelpers.Kql -Parameters @{ file = $file } {
+            param($file)
+            Mock Write-LdoLog {}
+            $first = @(Test-LdoKqlSyntax -Path $file -PassThru)[0]
+            $first.Line | Should -Be 2
+            $first.Column | Should -Be 8
+            Should -Invoke Write-LdoLog -ParameterFilter { $Message -ceq "KQL syntax: ${file}:2:8: Query operator expected. (KS176 at line 1, position 15 of the query)" }
+        }
+    }
+
+    It 'says only the place in the query when it cannot find the query in the rule' {
+        $file = Join-Path $TestDrive 'flow.yaml'
+        Set-Content -Path $file -Value '{display_name: flow, query: "EmailEvents | where |"}'
+        InModuleScope LibreDevOpsHelpers.Kql -Parameters @{ file = $file } {
+            param($file)
+            Mock Write-LdoLog {}
+            $first = @(Test-LdoKqlSyntax -Path $file -PassThru)[0]
+            $first.Line | Should -BeNullOrEmpty
+            Should -Invoke Write-LdoLog -ParameterFilter { $Message -ceq "KQL syntax: ${file}: Missing expression (KS006 at line 1, position 20 of the query)" }
+        }
+    }
+
+    It 'refuses a rule with no query, or a query that is not text, naming the file' {
+        $file = Join-Path $TestDrive 'no-query.yaml'
+        Set-Content -Path $file -Value 'display_name: x'
+        { Test-LdoKqlSyntax -Path $file } | Should -Throw "*no-query.yaml: nothing at query*"
+        Set-Content -Path $file -Value "query:`n  table: EmailEvents"
+        { Test-LdoKqlSyntax -Path $file } | Should -Throw '*no-query.yaml: the query is not text.'
+    }
+
+    It 'refuses a rule that is not YAML, naming the file once' {
+        $file = Join-Path $TestDrive 'not-yaml.yaml'
+        Set-Content -Path $file -Value 'query: [unclosed'
+        $thrown = { Test-LdoKqlSyntax -Path $file } | Should -Throw -PassThru
+        $thrown.Exception.Message | Should -BeLike "Test-LdoKqlSyntax: ${file}: not YAML*"
+    }
+}
+
+Describe 'Get-LdoKqlQuerySource' {
+
+    It 'finds the block of the last query key, as a reader keeps the last' {
+        InModuleScope LibreDevOpsHelpers.Kql {
+            $source = Get-LdoKqlQuerySource -Text "query: a`nquery: |`n  b`n" -Query "b`n"
+            $source.Line | Should -Be 2
+            $source.Column | Should -Be 8
+            $source.Block -join ',' | Should -Be '2,2'
+        }
+    }
+
+    It 'finds no block where the text does not hold the query as read' -ForEach @(
+        @{ Text = "query: |`n  DeviceFileEvents`n"; Query = "DeviceEvents`n" }
+        @{ Text = 'query: |'; Query = "DeviceEvents`n" }
+        @{ Text = "query: |`n"; Query = "`n" }
+    ) {
+        InModuleScope LibreDevOpsHelpers.Kql -Parameters @{ text = $Text; query = $Query } {
+            param($text, $query)
+            (Get-LdoKqlQuerySource -Text $text -Query $query).Block | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'places a value on another line at its key' {
+        InModuleScope LibreDevOpsHelpers.Kql {
+            $source = Get-LdoKqlQuerySource -Text "display_name: x`nquery:`n  'EmailEvents'" -Query 'EmailEvents'
+            $source.Line | Should -Be 2
+            $source.Column | Should -Be 1
+            $source.Block | Should -BeNullOrEmpty
+        }
+    }
 }
 
 Describe 'Test-LdoDefenderHuntingQuery' {
@@ -151,6 +261,27 @@ alert:
         $file = Join-Path $TestDrive 'bad-kql.yaml'
         Set-Content -Path $file -Value "display_name: bad`nquery: 'EmailEvents | where |'"
         Test-LdoDetectionRuleFile -Path $file | Should -BeFalse
+    }
+
+    It 'logs a query error at its line and column in the rule' {
+        $file = Join-Path $TestDrive 'bad-block.yaml'
+        Set-Content -Path $file -Value "display_name: bad`nquery: |`n  EmailEvents`n  | wher x"
+        InModuleScope LibreDevOpsHelpers.Kql -Parameters @{ file = $file } {
+            param($file)
+            Mock Write-LdoLog {}
+            Test-LdoDetectionRuleFile -Path $file | Should -BeFalse
+            Should -Invoke Write-LdoLog -ParameterFilter { $Level -eq 'ERROR' -and $Message -ceq "KQL syntax: ${file}:4:5: Query operator expected. (KS176)" }
+        }
+    }
+
+    It 'fails a rule whose query cannot be read for parsing, without throwing' {
+        InModuleScope LibreDevOpsHelpers.Kql -Parameters @{ good = $script:good } {
+            param($good)
+            Mock Test-LdoKqlSyntax { throw 'Test-LdoKqlSyntax: a tab in the indentation' }
+            Mock Write-LdoLog {}
+            Test-LdoDetectionRuleFile -Path $good | Should -BeFalse
+            Should -Invoke Write-LdoLog -ParameterFilter { $Level -eq 'ERROR' -and $Message -like '*the query could not be read: Test-LdoKqlSyntax: a tab*' }
+        }
     }
 
     It 'runs the remote validation only with -Remote' {

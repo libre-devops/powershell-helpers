@@ -2,6 +2,19 @@
 
 All notable changes to LibreDevOpsHelpers are recorded here.
 
+## Unreleased
+
+### Changed
+- `Test-LdoKqlSyntax` places each diagnostic at its line and column in its source
+  (`KQL syntax: rules/endpoint/x.yaml:14:5: Query operator expected. (KS176)`), where it gave a
+  character position counted from the start of the query, and `-PassThru` objects carry `Line`
+  and `Column`. `-Path` takes a detection rule (`.yaml` or `.yml`) and parses its query: one
+  written as a literal block (`query: |`) keeps its lines as the file's, so its diagnostics map
+  exactly, as `ldo xdr detections test` places the emulator's; one written another way is placed
+  at its start, with the line and position in the query beside the code.
+- `Test-LdoDetectionRuleFile`, and so `Invoke-LdoDetectionGate`, give a rule's query errors at
+  their line and column in the rule's file.
+
 ## 3.2.0
 
 ### Added

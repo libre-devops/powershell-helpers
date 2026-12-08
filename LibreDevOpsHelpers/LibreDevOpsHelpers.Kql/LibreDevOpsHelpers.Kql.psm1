@@ -148,38 +148,159 @@ function Install-LdoKustoLanguage {
     return $cached.FullName
 }
 
+function Get-LdoKqlQueryBlock {
+    # Internal: Header and the block's indent when line Header + Number of the text is the
+    # query's line Written, indented; nothing when the text does not hold it so.
+    [OutputType([int[]])]
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string[]]$Lines,
+        [Parameter(Mandatory)][int]$Header,
+        [Parameter(Mandatory)][int]$Number,
+        [Parameter(Mandatory)][string]$Written
+    )
+
+    if ($Header + $Number -gt $Lines.Count) { return $null }
+    $held = $Lines[$Header + $Number - 1]
+    $indent = $held.Length - $Written.Length
+    if ($indent -gt 0 -and $held.EndsWith($Written, [System.StringComparison]::Ordinal) -and -not $held.Substring(0, $indent).Trim()) {
+        return , [int[]]@($Header, $indent)
+    }
+    return $null
+}
+
+function Get-LdoKqlQuerySource {
+    # Internal: where a detection rule's query is in the rule's text, as the ldo CLI's
+    # detections.query_errors finds it. Line and Column are where the value of its top-level
+    # query key starts (the key itself when the value is on another line; 0 when there is no
+    # such key to find). Block, for a literal block (query: |) whose lines the text holds as
+    # the query has them, is the line of its | and the block's indent, so that line N of the
+    # query is that line plus N.
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Text,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Query
+    )
+
+    $lines = $Text -split '\r\n|\r|\n'
+    $line = 0
+    $column = 0
+    # The last query key, as a reader keeps the last of a key given twice.
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $key = [regex]::Match($lines[$i], '^query:(?=[ \t]|$)[ \t]*')
+        if ($key.Success) {
+            $line = $i + 1
+            $column = if ($key.Length -lt $lines[$i].Length) { $key.Length + 1 } else { 1 }
+        }
+    }
+
+    $block = $null
+    if ($line -gt 0 -and $lines[$line - 1].Substring($column - 1).StartsWith('|')) {
+        $written = $Query -split '\n'
+        for ($n = 0; $n -lt $written.Count; $n++) {
+            if ($written[$n].Trim()) {
+                $block = Get-LdoKqlQueryBlock -Lines $lines -Header $line -Number ($n + 1) -Written $written[$n]
+                break
+            }
+        }
+    }
+    return [pscustomobject]@{ Line = $line; Column = $column; Block = $block }
+}
+
+function Read-LdoKqlSource {
+    # Internal: a file's query and where it is in the file. A .yaml or .yml file is a detection
+    # rule, read by Get-LdoYamlValue and placed by Get-LdoKqlQuerySource; any other file is the
+    # query itself.
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)][string]$Path)
+
+    $text = [string](Get-Content -Raw $Path)
+    if ($Path -notmatch '\.ya?ml$') {
+        return [pscustomobject]@{ Label = $Path; Text = $text; Line = 1; Column = 1; Block = @(0, 0) }
+    }
+    try {
+        $query = @(Get-LdoYamlValue -Path $Path -Field query)
+    }
+    catch {
+        $reason = $_.Exception.Message
+        if (-not $reason.StartsWith("${Path}:")) { $reason = "${Path}: $reason" }
+        throw "Test-LdoKqlSyntax: $reason"
+    }
+    if ($query.Count -ne 1 -or $query[0] -isnot [string]) {
+        throw "Test-LdoKqlSyntax: ${Path}: the query is not text."
+    }
+    $place = Get-LdoKqlQuerySource -Text $text -Query $query[0]
+    return [pscustomobject]@{ Label = $Path; Text = $query[0]; Line = $place.Line; Column = $place.Column; Block = $place.Block }
+}
+
+function Get-LdoKqlDiagnosticPlace {
+    # Internal: where a diagnostic Offset characters into a source's query is. At the source's
+    # line and column when the query is the whole source or a literal block in it; otherwise at
+    # the query's start (or nowhere, when that is not known), with the line and position in the
+    # query to say beside the code.
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory)][pscustomobject]$Source,
+        [Parameter(Mandatory)][int]$Offset
+    )
+
+    $text = [string]$Source.Text
+    $before = $text.Substring(0, [Math]::Min($Offset, $text.Length))
+    $queryLine = $before.Split("`n").Count
+    $position = $before.Length - $before.LastIndexOf("`n")
+    if ($null -ne $Source.Block) {
+        return [pscustomobject]@{ Line = $Source.Block[0] + $queryLine; Column = $Source.Block[1] + $position; Beside = '' }
+    }
+    $beside = " at line $queryLine, position $position of the query"
+    if ($Source.Line -gt 0) {
+        return [pscustomobject]@{ Line = $Source.Line; Column = $Source.Column; Beside = $beside }
+    }
+    return [pscustomobject]@{ Line = $null; Column = $null; Beside = $beside }
+}
+
 function Test-LdoKqlSyntax {
     <#
     .SYNOPSIS
         Parses KQL offline with Kusto.Language and reports syntax errors.
 
     .DESCRIPTION
-        Runs each query (or each file's content) through the Kusto.Language parser, the
+        Runs each query (or each file's query) through the Kusto.Language parser, the
         library behind the product's own editors, entirely offline: no tenant, no
-        credentials. Error diagnostics are logged with their source label and character
-        position and make the result false; warnings are logged and do not. This is the
-        fast local rung of the detection validation ladder; semantic validation against
-        real tables happens remotely (Test-LdoHuntingQuery) or in the Terraform graph.
+        credentials. Error diagnostics are logged with their source label, line and column
+        and make the result false; warnings are logged and do not. This is the fast local
+        rung of the detection validation ladder; semantic validation against real tables
+        happens remotely (Test-LdoDefenderHuntingQuery) or in the Terraform graph.
+
+        Each diagnostic is placed at its line and column in its source: a query given as a
+        string, a .kql file, or a detection rule whose query is a literal block (query: |),
+        which keeps the query's lines as the file's. A rule's query written any other way
+        (folded with >, or quoted) is placed at its start, with the line and position in the
+        query beside the code.
 
     .PARAMETER Query
         One or more KQL queries to parse.
 
     .PARAMETER Path
-        One or more files, each containing a single KQL query.
+        One or more files: each a single KQL query, or a detection rule (.yaml or .yml)
+        whose query is parsed.
 
     .PARAMETER SourceLabel
         Label used in log messages for queries passed as strings. File paths label
         themselves.
 
     .PARAMETER PassThru
-        Emit the diagnostic objects (Source, Severity, Code, Position, Message) instead
-        of a boolean.
+        Emit the diagnostic objects (Source, Severity, Code, Position, Line, Column,
+        Message) instead of a boolean. Position counts characters from the start of the
+        query, from 0; Line and Column are where the diagnostic is in Source, from 1.
 
     .EXAMPLE
         Test-LdoKqlSyntax -Query 'DeviceProcessEvents | project Timestamp, ReportId'
 
     .EXAMPLE
         Test-LdoKqlSyntax -Path ./queries/rule.kql -PassThru
+
+    .EXAMPLE
+        Test-LdoKqlSyntax -Path ./rules/endpoint/event-log-cleared.yaml
+        # KQL syntax: ./rules/endpoint/event-log-cleared.yaml:14:5: Query operator expected. (KS176)
 
     .OUTPUTS
         System.Boolean by default; diagnostic objects with -PassThru.
@@ -208,14 +329,14 @@ function Test-LdoKqlSyntax {
         if ($PSCmdlet.ParameterSetName -eq 'Path') {
             foreach ($p in $Path) {
                 if (-not (Test-Path $p)) { throw "Test-LdoKqlSyntax: file not found: $p" }
-                $sources.Add([pscustomobject]@{ Label = $p; Text = (Get-Content -Raw $p) })
+                $sources.Add((Read-LdoKqlSource -Path $p))
             }
         }
         else {
             $i = 0
             foreach ($q in $Query) {
                 $label = if ($Query.Count -gt 1) { "$SourceLabel[$i]" } else { $SourceLabel }
-                $sources.Add([pscustomobject]@{ Label = $label; Text = $q })
+                $sources.Add([pscustomobject]@{ Label = $label; Text = $q; Line = 1; Column = 1; Block = @(0, 0) })
                 $i++
             }
         }
@@ -225,20 +346,25 @@ function Test-LdoKqlSyntax {
         foreach ($s in $sources) {
             $code = [Kusto.Language.KustoCode]::Parse($s.Text)
             foreach ($d in @($code.GetDiagnostics())) {
+                $place = Get-LdoKqlDiagnosticPlace -Source $s -Offset $d.Start
                 $item = [pscustomobject]@{
                     Source = $s.Label
                     Severity = "$($d.Severity)"
                     Code = $d.Code
                     Position = $d.Start
+                    Line = $place.Line
+                    Column = $place.Column
                     Message = $d.Message
                 }
                 $all.Add($item)
+                $where = if ($null -ne $place.Line) { "$($s.Label):$($place.Line):$($place.Column)" } else { $s.Label }
+                $said = "${where}: $($d.Message) ($($d.Code)$($place.Beside))"
                 if ($item.Severity -eq 'Error') {
                     $errorCount++
-                    Write-LdoLog -Level ERROR -Message "KQL syntax: $($s.Label): $($d.Message) ($($d.Code) at position $($d.Start))"
+                    Write-LdoLog -Level ERROR -Message "KQL syntax: $said"
                 }
                 else {
-                    Write-LdoLog -Level WARN -Message "KQL $($item.Severity.ToLower()): $($s.Label): $($d.Message) ($($d.Code) at position $($d.Start))"
+                    Write-LdoLog -Level WARN -Message "KQL $($item.Severity.ToLower()): $said"
                 }
             }
         }
@@ -492,7 +618,16 @@ function Test-LdoDetectionRuleFile {
         return $false
     }
 
-    if (-not (Test-LdoKqlSyntax -Query $query -SourceLabel $Path)) {
+    # The rule's own path, so each diagnostic is placed at its line and column in the file.
+    try {
+        $parsed = Test-LdoKqlSyntax -Path $Path
+    }
+    catch {
+        Write-LdoLog -Level ERROR -Message "Detection rule: ${Path}: the query could not be read: $($_.Exception.Message)"
+        return $false
+    }
+
+    if (-not $parsed) {
         $ok = $false
     }
     elseif ($Remote) {
