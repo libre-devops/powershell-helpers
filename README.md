@@ -139,6 +139,9 @@ Merge-LdoJson -Path ./base.json, ./prod.json -Changes | Format-Table Path, Chang
   placing each problem at the key or value at fault: a misspelt key names the key meant
   (`statuss: not a key here: did you mean status?`), and a key marked `deprecated` is a warning.
   It finds what `ldo yaml check --schema` finds.
+- `Get-LdoYamlPlace` reads YAML text once and gives the line and column of each key and value by
+  its path, as `Get-LdoJsonPlace` does for JSON, so a check on what a file holds can place what it
+  finds as written.
 - `ConvertFrom-LdoYaml` reads YAML through yq, or the powershell-yaml module
 
 ```powershell
@@ -255,6 +258,26 @@ Defender for Endpoint on Linux (`mdatp`).
 - Endpoint/XDR: `Get-LdoDefenderAlert`, `Invoke-LdoDefenderHuntingQuery`, `Invoke-LdoDefenderDeviceIsolation`, `Invoke-LdoDefenderAvScan`
 - Windows AV: `Get-LdoDefenderAvStatus`, `Start-LdoDefenderAvScan`, `Update-LdoDefenderAvSignature`, `Add-LdoDefenderAvExclusion`
 - Linux (mdatp): `Get-LdoMdatpHealth`, `Start-LdoMdatpScan`, `Update-LdoMdatpDefinition`, `Add-LdoMdatpExclusion`
+
+### Kql
+Custom detection rules and KQL, offline. Each is the twin of an `ldo xdr detections` command, and
+both meet the same shared cases in `tests/shared`.
+- `Test-LdoKqlSyntax` parses a query, or a rule's, with Kusto.Language, each diagnostic at its line
+  and column in the file; `Invoke-LdoDetectionGate` runs it, the schema and the limits below on a
+  folder of rules.
+- `Test-LdoDetectionRule` checks each continuous (NRT) rule against the limits Defender runs a rule
+  continuously within. With `-ActionTypePath`, each `ActionType` value a rule or hunt compares is
+  checked against Defender's list of each table's action types (as
+  [XDRInternals](https://xdrinternals.com/ActionTypeSchema-latest.json) publishes it), with the
+  value meant. With `-ExclusionPath`, each exclusion is checked as it is written and against the
+  rules and the calendar.
+- `Get-LdoDetectionRuleQuery` gives each rule's query as it is deployed, with the exclusions in
+  force appended, as the Terraform module appends them.
+
+```powershell
+Test-LdoDetectionRule -Path ./rules, ./hunts -ActionTypePath ./action-types.json -ExclusionPath ./exclusions
+(Get-LdoDetectionRuleQuery -Path ./rules/endpoint/lolbin-remote-download.yaml -ExclusionPath ./exclusions).Query
+```
 
 ### LogicApps
 Consumption Logic App workflow tooling. The offline half checks a definition against the contract

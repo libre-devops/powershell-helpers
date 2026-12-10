@@ -2472,6 +2472,80 @@ class LdoYamlCheck {
     }
 }
 
+class LdoYamlPlaceMap {
+    # What Get-LdoYamlPlace gives: the documents some YAML text holds, read as YAML 1.2 reads
+    # them, and where each of their keys and values was written.
+    [object[]]$Documents
+    hidden [LdoYamlPlaces]$Places
+
+    LdoYamlPlaceMap([string]$text) {
+        $scan = [LdoYamlReader]::Scan($text)
+        if ($null -ne $scan.Error) { throw $scan.Error }
+        $this.Documents = $scan.Documents
+        $this.Places = $scan.Places
+    }
+
+    # The line and column (each from 1) of the value a path names in the first document, or
+    # with key, of its key (a list item's key is the item itself). A path the text does not
+    # have is placed at the nearest place it does.
+    [int[]] At([object[]]$path, [bool]$key) {
+        return $this.Places.At(0, $path, $key)
+    }
+
+    # The same in the document numbered from 0.
+    [int[]] At([object[]]$path, [bool]$key, [int]$document) {
+        return $this.Places.At($document, $path, $key)
+    }
+}
+
+function Get-LdoYamlPlace {
+    <#
+    .SYNOPSIS
+        Reads YAML text, and finds where each of its keys and values is, to say where in a file
+        a problem is.
+
+    .DESCRIPTION
+        Reads YAML text once, as YAML 1.2 reads it (as Get-LdoYamlValue does), and returns an
+        object whose Documents are what the text holds and whose At method gives the line and
+        column (each from 1) of the value at a path in them, or of its key, as two numbers. A
+        path is a list of keys and item numbers, such as @('exclusions', 0, 'expires').
+        At(path, key) looks in the first document; At(path, key, document) in the one numbered
+        from 0. A list item's key is the item itself, a value left empty is placed at its key,
+        and a value an alias repeats at its anchor.
+
+        It is how a check on what a file holds places what it finds in the file as written.
+        Text that is not YAML throws, saying where.
+
+        The twin of the ldo CLI's core.yaml_reader Places.
+
+    .PARAMETER Content
+        The YAML text.
+
+    .EXAMPLE
+        $places = Get-LdoYamlPlace -Content (Get-Content -Raw ./exclusions/build-agents.yaml)
+        $line, $column = $places.At(@('exclusions', 0, 'expires'), $false)
+
+    .OUTPUTS
+        System.Object
+    #>
+    [CmdletBinding()]
+    [OutputType([object])]
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Content
+    )
+
+    try {
+        return [LdoYamlPlaceMap]::new($Content)
+    }
+    catch {
+        $cause = [LdoYamlReader]::Cause($_.Exception)
+        if ($cause -isnot [LdoYamlError]) { throw }
+        $message = $cause.Message
+        if ($cause.Hint) { $message += " ($($cause.Hint))" }
+        throw [LdoYamlError]::new($message, $cause.Line, $cause.Column, $cause.Rule, $cause.Hint)
+    }
+}
+
 function Read-LdoYamlFile {
     # Internal: a file's text, decoded as UTF-8 strictly.
     [OutputType([string])]

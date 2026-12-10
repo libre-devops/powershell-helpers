@@ -81,7 +81,7 @@ BeforeAll {
 }
 
 Describe 'Yaml module surface' {
-    It 'exports the expected commands' -ForEach @('ConvertTo-LdoYaml', 'ConvertFrom-LdoYaml', 'Get-LdoYamlValue', 'Test-LdoYaml') {
+    It 'exports the expected commands' -ForEach @('ConvertTo-LdoYaml', 'ConvertFrom-LdoYaml', 'Get-LdoYamlValue', 'Get-LdoYamlPlace', 'Test-LdoYaml') {
         Get-Command $_ -ErrorAction SilentlyContinue | Should -Not -BeNullOrEmpty
     }
 }
@@ -274,6 +274,35 @@ Describe 'Reading YAML' {
         $text = "--- 5`n--- `na: 1`n---`n- x`n"
         @(0..2 | ForEach-Object { Get-Place $text @() -Document $_ }) | Should -BeExactly @('1:5', '3:1', '5:1')
         Get-Place $text @('a') -Document 1 | Should -BeExactly '3:4'
+    }
+}
+
+Describe 'Get-LdoYamlPlace' {
+    It 'reads the documents, and places each value and key at its line and column' {
+        $places = Get-LdoYamlPlace -Content "exclusions:`n  - kind: hosts`n    values: [a, b]`n    expires:`n"
+        $places.Documents[0]['exclusions'][0]['kind'] | Should -BeExactly 'hosts'
+        $places.At(@('exclusions', 0, 'kind'), $false) | Should -Be @(2, 11)
+        $places.At(@('exclusions', 0, 'kind'), $true) | Should -Be @(2, 5)
+        $places.At(@('exclusions', 0, 'values', 1), $false) | Should -Be @(3, 17)
+        $places.At(@('exclusions', 0), $true) | Should -Be @(2, 5) # a list item's key is the item
+        $places.At(@('exclusions', 0, 'expires'), $false) | Should -Be @(4, 5) # left empty: its key
+    }
+
+    It 'places a path the text does not have at the nearest place it does' {
+        $places = Get-LdoYamlPlace -Content "a:`n  b: 1`n"
+        $places.At(@('a', 'c'), $false) | Should -Be @(2, 3)
+    }
+
+    It 'places in each document of several' {
+        $places = Get-LdoYamlPlace -Content "a: 1`n---`na: 2`n"
+        $places.At(@('a'), $false, 1) | Should -Be @(3, 4)
+    }
+
+    It 'refuses text that is not YAML, saying where' {
+        $thrown = $null
+        try { Get-LdoYamlPlace -Content "a: [" } catch { $thrown = $_.Exception }
+        $thrown | Should -Not -BeNullOrEmpty
+        $thrown.Line | Should -BeGreaterThan 0
     }
 }
 

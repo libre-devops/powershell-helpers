@@ -2,6 +2,29 @@
 
 All notable changes to LibreDevOpsHelpers are recorded here.
 
+## Unreleased
+
+### Added
+- `Test-LdoDetectionRule -ActionTypePath`: each `ActionType` value a rule or hunt compares (`==`,
+  `=~`, `in`, `startswith` and the like) checked against Defender's list of each table's action
+  types, JSON or YAML in the shape XDRInternals publishes, several read together. A value Defender
+  never writes is an error at its line and column, with the value meant; a value that differs only
+  in case is one with `==` and fine with `=~`. A query reading a table with no list
+  (`CloudAppEvents`) is not checked. The twin of `ldo xdr detections check --action-types`: both
+  meet `tests/shared/detection-action-types.json`.
+- `Test-LdoDetectionRule -ExclusionPath` and `-Today`: each exclusion (`kind`, `values`, `rules`,
+  `reason`, `expires`, and optionally `ticket` and `columns`) checked as it is written, and against
+  the rules: past its date is an error, within 30 days of it a warning, and so is naming a rule
+  there is not, or one that maps nothing of its kind.
+- `Get-LdoDetectionRuleQuery`: each rule's query as it is deployed, with the exclusions in force
+  appended as one `where`, as the Terraform module (4.1.0) and `ldo xdr detections test
+  --exclusions` append it: both meet `tests/shared/detection-exclusions.json`.
+- `Get-LdoYamlPlace`: the line and column of each key and value of YAML text by its path, the twin
+  of `Get-LdoJsonPlace`.
+
+### Changed
+- `Test-LdoDetectionRule` counts warnings apart from errors, and logs each at its level.
+
 ## 3.3.0
 
 ### Added

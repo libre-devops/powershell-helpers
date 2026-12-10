@@ -923,14 +923,16 @@ function Get-LdoKqlContinuousProblem {
 }
 
 function Get-LdoDetectionRuleCheck {
-    # Internal: what checking one rule file finds, as the ldo CLI's detections.continuous
-    # check_rule: whether it runs continuously, and each problem placed at its line and column in
-    # the file. A file that cannot be read as a rule is one problem, said as Test-LdoYaml says it.
+    # Internal: what checking one rule or hunt file finds, as the ldo CLI's detections.checks
+    # check_file: whether it runs continuously, each problem placed at its line and column in
+    # the file, and what the file holds (Spec). A continuous rule's query is checked against the
+    # limits, and given Listed (Read-LdoDetectionActionType), any query's action types. A file
+    # that cannot be read as a rule is one problem, said as Test-LdoYaml says it.
     # Kusto.Language must be loaded (Install-LdoKustoLanguage).
     [OutputType([pscustomobject])]
-    param([Parameter(Mandatory)][string]$Path)
+    param([Parameter(Mandatory)][string]$Path, [object]$Listed)
 
-    $result = [pscustomobject]@{ Continuous = $false; Notes = @() }
+    $result = [pscustomobject]@{ Continuous = $false; Notes = @(); Spec = $null }
     try {
         $text = [System.IO.File]::ReadAllText($Path, [System.Text.UTF8Encoding]::new($false, $true))
     }
@@ -943,20 +945,26 @@ function Get-LdoDetectionRuleCheck {
         $result.Notes = @(New-LdoDetectionRuleNote -Line $unreadable.Line -Column $unreadable.Column -Rule 'rule-file' -Message $unreadable.Message)
         return $result
     }
+    $result.Spec = (Get-LdoYamlPlace -Content $text).Documents[0]
     $frequency = @(Get-LdoDetectionRuleValue -Text $text -Field frequency)
-    if (-not ($frequency.Count -eq 1 -and $frequency[0] -is [string] -and $frequency[0].Trim().ToUpperInvariant() -ceq 'PT0S')) {
-        return $result
-    }
-    $result.Continuous = $true
+    $running = $frequency.Count -eq 1 -and $frequency[0] -is [string] -and $frequency[0].Trim().ToUpperInvariant() -ceq 'PT0S'
+    $result.Continuous = $running
+    if (-not $running -and $null -eq $Listed) { return $result }
     $query = @(Get-LdoDetectionRuleValue -Text $text -Field query)
     if (-not ($query.Count -eq 1 -and $query[0] -is [string] -and $query[0].Trim())) {
+        if (-not $running) { return $result }
         $key = Get-LdoYamlKeyLine -Text $text -Key 'frequency'
         $result.Notes = @(New-LdoDetectionRuleNote -Line $key -Column 1 -Rule 'rule-query' -Message 'the rule runs continuously, and has no query to check')
         return $result
     }
     $source = Get-LdoKqlQuerySource -Text $text -Query $query[0]
     $lines = $query[0].Split("`n").Count
-    $result.Notes = @(foreach ($found in @(Get-LdoKqlContinuousProblem -Query $query[0])) {
+    $problems = @(if ($running) { Get-LdoKqlContinuousProblem -Query $query[0] })
+    if ($null -ne $Listed) {
+        # By place, the continuous rule's limits first where two share one, as the ldo CLI sorts them.
+        $problems = @(@($problems) + @(Get-LdoKqlActionTypeProblem -Query $query[0] -Listed $Listed) | Sort-Object -Property Line, Column -Stable)
+    }
+    $result.Notes = @(foreach ($found in $problems) {
             if ($null -ne $source.Block -and $found.Line -ge 1 -and $found.Line -le $lines) {
                 New-LdoDetectionRuleNote -Line ($source.Block[0] + $found.Line) -Column ($source.Block[1] + $found.Column) -Rule $found.Rule -Message $found.Message
             }
@@ -1005,11 +1013,852 @@ function Get-LdoYamlKeyLine {
     return $found
 }
 
+# --- Action types --------------------------------------------------------------------------
+
+# The tables of Defender's advanced hunting schema with an ActionType column, as the ldo CLI's
+# copy of the schema has them (tests/shared/detection-action-types.json): a query is checked
+# only when each of these it reads is on the lists given, as any other could write the value.
+$script:ActionTypeTables = @(
+    'BehaviorEntities', 'BehaviorInfo', 'CloudAppEvents', 'CloudAuditEvents', 'CloudProcessEvents',
+    'CloudStorageAggregatedEvents', 'DeviceEvents', 'DeviceFileEvents', 'DeviceImageLoadEvents',
+    'DeviceLogonEvents', 'DeviceNetworkEvents', 'DeviceProcessEvents', 'DeviceRegistryEvents',
+    'EmailPostDeliveryEvents', 'IdentityDirectoryEvents', 'IdentityLogonEvents', 'IdentityQueryEvents',
+    'MessagePostDeliveryEvents', 'UrlClickEvents'
+)
+# How each comparison treats case: true where it is case sensitive.
+$script:ActionTypeEquals = [System.Collections.Generic.Dictionary[string, bool]]::new([System.StringComparer]::Ordinal)
+$script:ActionTypeEquals['=='] = $true
+$script:ActionTypeEquals['!='] = $true
+$script:ActionTypeEquals['=~'] = $false
+$script:ActionTypeEquals['!~'] = $false
+$script:ActionTypeIn = [System.Collections.Generic.Dictionary[string, bool]]::new([System.StringComparer]::Ordinal)
+$script:ActionTypeIn['in'] = $true
+$script:ActionTypeIn['!in'] = $true
+$script:ActionTypeIn['in~'] = $false
+$script:ActionTypeIn['!in~'] = $false
+# The operators that match part of a value. has matches whole terms, and is taken as contains
+# here: a looser test, so never a false alarm.
+$script:ActionTypeParts = @('startswith', 'endswith', 'contains', 'has')
+$script:ActionTypeShape = '[{"TableName": "DeviceEvents", "ActionTypes": ["AntivirusDetection", ...]}]'
+# A query's names, past its strings and comments, as the ldo CLI's detections.tables reads them.
+$script:KqlNamePattern = [regex]::new('```.*?```|@''[^'']*(?:''''[^'']*)*''|@"[^"]*(?:""[^"]*)*"|''(?:[^''\\\n]|\\.)*''|"(?:[^"\\\n]|\\.)*"|//[^\n]*|(?<name>[A-Za-z_][A-Za-z0-9_]*)', 'Singleline')
+
+function Get-LdoKqlClosest {
+    # Internal: the name Word was most likely meant to be, as the ldo CLI's util.closest finds
+    # it: the same but for case, else within a few letters (a third of its length, at least
+    # one), the first of the nearest; nothing when none is that close.
+    [OutputType([string])]
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Word, [AllowEmptyCollection()][string[]]$Name = @())
+
+    $lowered = @(Get-LdoKqlCodePoint -Text $Word -Lower)
+    $best = $null
+    $nearest = [Math]::Max(1, [Math]::Floor($lowered.Count / 3)) + 1
+    foreach ($candidate in $Name) {
+        $distance = Get-LdoKqlEditDistance -First $lowered -Second @(Get-LdoKqlCodePoint -Text $candidate -Lower)
+        if ($distance -lt $nearest) {
+            $best = $candidate
+            $nearest = $distance
+        }
+    }
+    return $best
+}
+
+function Get-LdoKqlCodePoint {
+    # Internal: Text's code points, with A to Z lowered when -Lower, and nothing else changed.
+    [OutputType([int])]
+    param([AllowEmptyString()][string]$Text, [switch]$Lower)
+
+    $points = [System.Collections.Generic.List[int]]::new()
+    for ($i = 0; $i -lt $Text.Length; $i++) {
+        if ([char]::IsSurrogatePair($Text, $i)) {
+            $points.Add([char]::ConvertToUtf32($Text, $i))
+            $i++
+            continue
+        }
+        $code = [int]$Text[$i]
+        if ($Lower -and $code -ge 65 -and $code -le 90) { $code += 32 }
+        $points.Add($code)
+    }
+    $points
+}
+
+function Get-LdoKqlEditDistance {
+    # Internal: how many letters to add, drop or change to make one text the other (Levenshtein).
+    [OutputType([int])]
+    param([AllowEmptyCollection()][int[]]$First, [AllowEmptyCollection()][int[]]$Second)
+
+    $previous = [int[]](0..$Second.Count)
+    for ($row = 1; $row -le $First.Count; $row++) {
+        $current = [int[]]::new($Second.Count + 1)
+        $current[0] = $row
+        for ($column = 1; $column -le $Second.Count; $column++) {
+            $cost = if ($First[$row - 1] -eq $Second[$column - 1]) { 0 } else { 1 }
+            $current[$column] = [Math]::Min([Math]::Min($previous[$column] + 1, $current[$column - 1] + 1), $previous[$column - 1] + $cost)
+        }
+        $previous = $current
+    }
+    return $previous[$Second.Count]
+}
+
+function Read-LdoDetectionText {
+    # Internal: a file's text, decoded as UTF-8 strictly.
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string]$Path)
+
+    return [System.IO.File]::ReadAllText((Resolve-Path -LiteralPath $Path).ProviderPath, [System.Text.UTF8Encoding]::new($false, $true))
+}
+
+function Read-LdoDetectionActionType {
+    # Internal: each table's action types, from every file in Path together: JSON or YAML lists
+    # of TableName and ActionTypes, as XDRInternals publishes them, keys in any case, or such a
+    # list under tables; as the ldo CLI's detections.action_types reads them.
+    [OutputType([System.Collections.Generic.Dictionary[string, System.Collections.Generic.HashSet[string]]])]
+    param([Parameter(Mandatory)][string[]]$Path)
+
+    $found = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.HashSet[string]]]::new([System.StringComparer]::Ordinal)
+    foreach ($file in $Path) {
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Test-LdoDetectionRule: $file does not exist; name a list of each table's action types." }
+        # Assigned, not given as a value, so that a list of one stays a list.
+        $document = $null
+        if ([System.IO.Path]::GetExtension($file) -ieq '.json') {
+            try { $document = ConvertFrom-LdoJson -Path $file } catch { throw "$file is not JSON: $($_.Exception.Message)" }
+        }
+        else {
+            try { $document = (Get-LdoYamlPlace -Content (Read-LdoDetectionText -Path $file)).Documents[0] } catch { throw "$file is not YAML: $($_.Exception.Message)" }
+        }
+        ConvertTo-LdoDetectionActionType -Document $document -Source $file -Into $found
+    }
+    return $found
+}
+
+function ConvertTo-LdoDetectionActionType {
+    # Internal: each table's action types from Document, checked, added to Into; Source names
+    # where it came from, for the errors.
+    param([AllowNull()][object]$Document, [Parameter(Mandatory)][string]$Source, [Parameter(Mandatory)][object]$Into)
+
+    if ($Document -is [System.Collections.IDictionary] -or $Document -is [System.Management.Automation.PSCustomObject]) {
+        $Document = Get-LdoDetectionAnyCaseKey -Mapping $Document -Name 'tables'
+    }
+    if ($Document -isnot [System.Collections.IList]) { throw "$Source is not a list of tables' action types: write $script:ActionTypeShape" }
+    foreach ($item in $Document) {
+        $table = Get-LdoDetectionAnyCaseKey -Mapping $item -Name 'tablename'
+        $values = Get-LdoDetectionAnyCaseKey -Mapping $item -Name 'actiontypes'
+        if ($table -isnot [string] -or $values -isnot [System.Collections.IList]) {
+            throw "${Source}: each entry needs a TableName and a list of ActionTypes: write $script:ActionTypeShape"
+        }
+        if (@($values | Where-Object { $_ -isnot [string] }).Count) { throw "${Source}: ${table}'s ActionTypes are not all text" }
+        if (-not $Into.ContainsKey($table)) { $Into[$table] = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal) }
+        foreach ($value in $values) { [void]$Into[$table].Add($value) }
+    }
+}
+
+function Get-LdoDetectionAnyCaseKey {
+    # Internal: Mapping's value for Name in any case: XDRInternals writes TableName, and copies
+    # of its list tableName. Nothing when Mapping is not a mapping or has no such key.
+    [OutputType([object])]
+    param([AllowNull()][object]$Mapping, [Parameter(Mandatory)][string]$Name)
+
+    if ($Mapping -is [System.Collections.IDictionary]) {
+        foreach ($key in $Mapping.Keys) {
+            if ($key -is [string] -and $key.ToLowerInvariant() -ceq $Name) { return , $Mapping[$key] }
+        }
+    }
+    elseif ($Mapping -is [System.Management.Automation.PSCustomObject]) {
+        foreach ($property in $Mapping.PSObject.Properties) {
+            if ($property.Name.ToLowerInvariant() -ceq $Name) { return , $property.Value }
+        }
+    }
+    return $null
+}
+
+function Get-LdoKqlTableReference {
+    # Internal: the tables in Known that Query names, in the order it first names them.
+    [OutputType([string])]
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Query, [Parameter(Mandatory)][string[]]$Known)
+
+    $names = [System.Collections.Generic.HashSet[string]]::new([string[]]$Known, [System.StringComparer]::Ordinal)
+    $found = [System.Collections.Generic.List[string]]::new()
+    foreach ($match in $script:KqlNamePattern.Matches($Query)) {
+        $name = $match.Groups['name']
+        if ($name.Success -and $names.Contains($name.Value) -and -not $found.Contains($name.Value)) { $found.Add($name.Value) }
+    }
+    $found
+}
+
+function Get-LdoKqlStringValue {
+    # Internal: the value a Kusto string literal holds: verbatim (@"...") doubles its quotes,
+    # and the others escape with a backslash; h obfuscates it and changes nothing.
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string]$Text)
+
+    if ($Text.Length -gt 0 -and $Text[0] -cin 'h', 'H') { $Text = $Text.Substring(1) }
+    if ($Text.StartsWith('@')) {
+        $quote = [string]$Text[1]
+        return $Text.Substring(2, $Text.Length - 3).Replace($quote + $quote, $quote)
+    }
+    if ($Text.StartsWith('```') -or $Text.StartsWith('~~~')) { return $Text.Substring(3, $Text.Length - 6) }
+    $body = $Text.Substring(1, $Text.Length - 2)
+    $out = [System.Text.StringBuilder]::new()
+    for ($i = 0; $i -lt $body.Length; $i++) {
+        if ($body[$i] -ceq '\' -and $i + 1 -lt $body.Length) {
+            $next = [string]$body[$i + 1]
+            $escaped = switch -CaseSensitive ($next) { 'n' { "`n" } 't' { "`t" } 'r' { "`r" } default { $next } }
+            [void]$out.Append($escaped)
+            $i++
+        }
+        else {
+            [void]$out.Append($body[$i])
+        }
+    }
+    return $out.ToString()
+}
+
+function Get-LdoKqlActionTypePart {
+    # Internal: for an operator matching part of a value (startswith, !has_cs ...), its name
+    # without the !, its test and whether it is case sensitive; nothing for any other.
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)][string]$Operator)
+
+    $name = if ($Operator.StartsWith('!')) { $Operator.Substring(1) } else { $Operator }
+    $sensitive = $name.EndsWith('_cs')
+    $test = if ($sensitive) { $name.Substring(0, $name.Length - 3) } else { $name }
+    if ($test -cnotin $script:ActionTypeParts) { return $null }
+    [pscustomobject]@{ Name = $name; Test = $test; Sensitive = $sensitive }
+}
+
+function Test-LdoKqlActionTypePart {
+    # Internal: whether a listed value passes Test (startswith, endswith, contains or has) for
+    # Value, both already folded to the same case if need be.
+    [OutputType([bool])]
+    param([Parameter(Mandatory)][string]$Test, [AllowEmptyString()][string]$Listed, [AllowEmptyString()][string]$Value)
+
+    switch -CaseSensitive ($Test) {
+        'startswith' { return $Listed.StartsWith($Value, [System.StringComparison]::Ordinal) }
+        'endswith' { return $Listed.EndsWith($Value, [System.StringComparison]::Ordinal) }
+        default { return $Listed.Contains($Value, [System.StringComparison]::Ordinal) }
+    }
+    return $false
+}
+
+function Get-LdoKqlActionTypeCompared {
+    # Internal: the comparison after the ActionType token at Index: its operator and each string
+    # token it compares, or nothing when it is not one this checks.
+    [OutputType([object[]])]
+    param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Tokens, [int]$Index)
+
+    if ($Index + 2 -ge $Tokens.Count) { return }
+    $operator = $Tokens[$Index + 1].Text
+    $following = $Tokens[$Index + 2]
+    if ($script:ActionTypeEquals.ContainsKey($operator) -or (Get-LdoKqlActionTypePart -Operator $operator)) {
+        if ("$($following.Kind)" -eq 'StringLiteralToken') { , @($operator, $following) }
+        return
+    }
+    if (-not ($script:ActionTypeIn.ContainsKey($operator) -and $following.Text -ceq '(')) { return }
+    $strings = [System.Collections.Generic.List[object]]::new()
+    for ($i = $Index + 3; $i -lt $Tokens.Count; $i++) {
+        $token = $Tokens[$i]
+        if ($token.Text -ceq ')') {
+            foreach ($string in $strings) { , @($operator, $string) }
+            return
+        }
+        if ("$($token.Kind)" -eq 'StringLiteralToken') { $strings.Add($token) }
+        elseif ($token.Text -cne ',') { return }
+    }
+}
+
+function Get-LdoKqlActionTypeUnknown {
+    # Internal: why Value is no action type of the tables Named, or nothing when it is one.
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string]$Operator, [AllowEmptyString()][string]$Value, [AllowEmptyCollection()][string[]]$Values, [string]$Named)
+
+    $part = Get-LdoKqlActionTypePart -Operator $Operator
+    if ($part) {
+        $folded = if ($part.Sensitive) { $Value } else { $Value.ToLowerInvariant() }
+        foreach ($listed in $Values) {
+            $against = if ($part.Sensitive) { $listed } else { $listed.ToLowerInvariant() }
+            if (Test-LdoKqlActionTypePart -Test $part.Test -Listed $against -Value $folded) { return '' }
+        }
+        return "no action type of $Named $($part.Name) `"$Value`""
+    }
+    $sensitive = if ($script:ActionTypeEquals.ContainsKey($Operator)) { $script:ActionTypeEquals[$Operator] } else { $script:ActionTypeIn[$Operator] }
+    if ($Value -cin $Values) { return '' }
+    $same = @($Values | Where-Object { $_.ToLowerInvariant() -ceq $Value.ToLowerInvariant() })
+    if ($same.Count -and -not $sensitive) { return '' }
+    if ($same.Count) { return "Defender writes `"$($same[0])`": write it so, or compare with =~" }
+    $message = "`"$Value`" is not an action type of $Named, as Defender's schema lists them"
+    $close = Get-LdoKqlClosest -Word $Value -Name $Values
+    if ($null -ne $close) { $message += ": did you mean `"$close`"?" }
+    return $message
+}
+
+function Get-LdoKqlActionTypeProblem {
+    # Internal: each ActionType value Query compares that no table it reads has, placed by its
+    # line and position in the query (both from 1), as the ldo CLI's detections.action_types
+    # finds them: only when every table it reads with an ActionType column is on Listed.
+    # Kusto.Language must be loaded (Install-LdoKustoLanguage).
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Query, [Parameter(Mandatory)][object]$Listed)
+
+    $read = @(Get-LdoKqlTableReference -Query $Query -Known $script:ActionTypeTables)
+    if ($read.Count -eq 0 -or @($read | Where-Object { -not $Listed.ContainsKey($_) }).Count) { return }
+    $union = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    foreach ($table in $read) { $union.UnionWith($Listed[$table]) }
+    [string[]]$values = @($union)
+    [Array]::Sort($values, [System.StringComparer]::Ordinal)
+    $named = $read -join ' or '
+
+    $code = [Kusto.Language.KustoCode]::Parse($Query)
+    $tokens = [System.Collections.Generic.List[object]]::new()
+    $code.Syntax.WalkTokens([System.Action[Kusto.Language.Syntax.SyntaxToken]] { param($token) if ("$($token.Kind)" -ne 'EndOfTextToken') { $tokens.Add($token) } })
+    $all = $tokens.ToArray()
+    for ($i = 0; $i -lt $all.Count; $i++) {
+        if ("$($all[$i].Kind)" -ne 'IdentifierToken' -or $all[$i].Text -cne 'ActionType') { continue }
+        foreach ($pair in @(Get-LdoKqlActionTypeCompared -Tokens $all -Index $i)) {
+            $message = Get-LdoKqlActionTypeUnknown -Operator $pair[0] -Value (Get-LdoKqlStringValue -Text $pair[1].Text) -Values $values -Named $named
+            if (-not $message) { continue }
+            $before = $Query.Substring(0, [Math]::Min($pair[1].TextStart, $Query.Length))
+            $line = $before.Split("`n").Count
+            $column = $before.Length - $before.LastIndexOf("`n")
+            New-LdoDetectionRuleNote -Line $line -Column $column -Rule 'action-type' -Message $message
+        }
+    }
+}
+
+# --- Exclusions ----------------------------------------------------------------------------
+
+# The Terraform module's entity mapping groups, each a kind of entity a rule can map.
+$script:ExclusionKinds = @(
+    'accounts', 'amazon_resources', 'azure_resources', 'cloud_applications', 'dns', 'files',
+    'google_cloud_resources', 'hosts', 'ips', 'mail_clusters', 'mail_messages', 'mailboxes',
+    'oauth_applications', 'processes', 'registry_values', 'security_groups', 'urls'
+)
+$script:ExclusionRequired = @('kind', 'values', 'rules', 'reason', 'expires')
+$script:ExclusionOptional = @('ticket', 'columns')
+$script:ExclusionShape = 'write exclusions: followed by a list of entries, each with kind, values, rules, reason, expires'
+# An exclusion this close to its date is warned of, so it is renewed or let lapse on purpose.
+$script:ExclusionWarnDays = 30
+
+function ConvertTo-LdoPythonText {
+    # Internal: Value as Python's repr writes it, so a message names a value as the ldo CLI's
+    # does: 'text' (or "text" when it holds a ' and no "), None, True, numbers, lists and maps.
+    [OutputType([string])]
+    param([AllowNull()][object]$Value)
+
+    if ($null -eq $Value) { return 'None' }
+    if ($Value -is [bool]) { return "$Value" }
+    if ($Value -is [string]) {
+        $quote = if ($Value.Contains("'") -and -not $Value.Contains('"')) { '"' } else { "'" }
+        $body = $Value.Replace('\', '\\').Replace("`n", '\n').Replace("`r", '\r').Replace("`t", '\t').Replace($quote, "\$quote")
+        return "$quote$body$quote"
+    }
+    if ($Value -is [System.Collections.IDictionary]) {
+        $pairs = foreach ($key in $Value.Keys) { "$(ConvertTo-LdoPythonText $key): $(ConvertTo-LdoPythonText $Value[$key])" }
+        return '{' + (@($pairs) -join ', ') + '}'
+    }
+    if ($Value -is [System.Collections.IList]) {
+        return '[' + (@(foreach ($item in $Value) { ConvertTo-LdoPythonText $item }) -join ', ') + ']'
+    }
+    return [System.Convert]::ToString($Value, [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Read-LdoDetectionExclusion {
+    # Internal: the exclusions in every file in Path, each checked as it is written, as the ldo
+    # CLI's detections.exclusions reads them: Exclusions, those that could be used; Notes, each
+    # problem placed at its line and column in its file; and Files, how many were read.
+    [OutputType([pscustomobject])]
+    param([AllowEmptyCollection()][string[]]$Path = @())
+
+    $loaded = [pscustomobject]@{
+        Exclusions = [System.Collections.Generic.List[object]]::new()
+        Notes = [System.Collections.Generic.List[object]]::new()
+        Files = $Path.Count
+    }
+    foreach ($file in $Path) {
+        foreach ($note in @(Read-LdoDetectionExclusionFile -Path $file -Into $loaded.Exclusions)) {
+            $loaded.Notes.Add([pscustomobject]@{ File = $file; Line = $note.Line; Column = $note.Column; Severity = $note.Severity; Rule = $note.Rule; Message = $note.Message })
+        }
+    }
+    return $loaded
+}
+
+function Read-LdoDetectionExclusionFile {
+    # Internal: each problem with one exclusions file; each entry that can be used is added to
+    # Into.
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Generic.List[object]]$Into)
+
+    try {
+        $text = Read-LdoDetectionText -Path $Path
+    }
+    catch {
+        return New-LdoDetectionExclusionNote -Place @(1, 1) -Message $_.Exception.Message
+    }
+    $unreadable = @(Test-LdoYaml -Content $text | Where-Object Severity -EQ 'error') | Select-Object -First 1
+    if ($unreadable) { return New-LdoDetectionExclusionNote -Place @($unreadable.Line, $unreadable.Column) -Message $unreadable.Message }
+    $places = Get-LdoYamlPlace -Content $text
+    $document = $places.Documents[0]
+    $entries = $null
+    if ($document -is [System.Collections.IDictionary] -and $document.Contains('exclusions')) { $entries = $document['exclusions'] }
+    if ($entries -isnot [System.Collections.IList]) { return New-LdoDetectionExclusionNote -Place @(1, 1) -Message "no exclusions: $script:ExclusionShape" }
+    [string[]]$extras = @($document.Keys | Where-Object { $_ -cne 'exclusions' })
+    [Array]::Sort($extras, [System.StringComparer]::Ordinal)
+    foreach ($extra in $extras) {
+        New-LdoDetectionExclusionNote -Place $places.At(@($extra), $true) -Message "unknown key ${extra}: $script:ExclusionShape"
+    }
+    for ($index = 0; $index -lt $entries.Count; $index++) {
+        $reader = [pscustomobject]@{ File = $Path; Places = $places; Index = $index; Notes = [System.Collections.Generic.List[object]]::new(); Where = @{} }
+        $reader.Where[''] = $places.At(@('exclusions', $index), $true)
+        $exclusion = Read-LdoDetectionExclusionEntry -Reader $reader -Entry $entries[$index]
+        $reader.Notes | Sort-Object -Property Line, Column -Stable
+        if ($null -ne $exclusion) { $Into.Add($exclusion) }
+    }
+}
+
+function New-LdoDetectionExclusionNote {
+    # Internal: a problem with an exclusion, at Place (a line and a column).
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '',
+        Justification = 'It builds an object and changes nothing.')]
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)][int[]]$Place, [Parameter(Mandatory)][string]$Message, [string]$Severity = 'error')
+
+    [pscustomobject]@{ Line = $Place[0]; Column = $Place[1]; Severity = $Severity; Rule = 'exclusion'; Message = $Message }
+}
+
+function Get-LdoDetectionExclusionPlace {
+    # Internal: where Part of the entry a Reader reads was written.
+    [OutputType([int[]])]
+    param([Parameter(Mandatory)][pscustomobject]$Reader, [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Part, [switch]$Key)
+
+    return , $Reader.Places.At(@('exclusions', $Reader.Index) + $Part, [bool]$Key)
+}
+
+function Add-LdoDetectionExclusionProblem {
+    # Internal: a problem with the entry a Reader reads, at Place.
+    param([Parameter(Mandatory)][pscustomobject]$Reader, [Parameter(Mandatory)][int[]]$Place, [Parameter(Mandatory)][string]$Message)
+
+    $Reader.Notes.Add((New-LdoDetectionExclusionNote -Place $Place -Message $Message))
+}
+
+function Read-LdoDetectionExclusionEntry {
+    # Internal: one entry, read and checked; nothing when it has a problem, each added to the
+    # Reader's Notes.
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)][pscustomobject]$Reader, [AllowNull()][object]$Entry)
+
+    if ($Entry -isnot [System.Collections.IDictionary]) {
+        Add-LdoDetectionExclusionProblem -Reader $Reader -Place $Reader.Where[''] -Message "an exclusion is a mapping: $script:ExclusionShape"
+        return $null
+    }
+    $allowed = ($script:ExclusionRequired + $script:ExclusionOptional) -join ', '
+    foreach ($key in $Entry.Keys) {
+        if ($key -cnotin $script:ExclusionRequired -and $key -cnotin $script:ExclusionOptional) {
+            Add-LdoDetectionExclusionProblem -Reader $Reader -Place (Get-LdoDetectionExclusionPlace -Reader $Reader -Part @($key) -Key) -Message "unknown key ${key}: an exclusion has $allowed"
+        }
+    }
+    foreach ($key in $script:ExclusionRequired) {
+        if (-not $Entry.Contains($key)) { Add-LdoDetectionExclusionProblem -Reader $Reader -Place $Reader.Where[''] -Message "the exclusion has no $key" }
+        else { $Reader.Where[$key] = Get-LdoDetectionExclusionPlace -Reader $Reader -Part @($key) }
+    }
+    $kind = Read-LdoDetectionExclusionKind -Reader $Reader -Entry $Entry
+    $values = @(Read-LdoDetectionExclusionText -Reader $Reader -Entry $Entry -Key 'values' -List)
+    $rules = @(Read-LdoDetectionExclusionText -Reader $Reader -Entry $Entry -Key 'rules' -List)
+    if ('*' -cin $rules -and $rules.Count -gt 1) {
+        Add-LdoDetectionExclusionProblem -Reader $Reader -Place $Reader.Where['rules'] -Message '"*" means every rule: write it alone'
+    }
+    $reason = Read-LdoDetectionExclusionText -Reader $Reader -Entry $Entry -Key 'reason'
+    $expires = Read-LdoDetectionExclusionDate -Reader $Reader -Entry $Entry
+    $ticket = if ($Entry.Contains('ticket')) { Read-LdoDetectionExclusionText -Reader $Reader -Entry $Entry -Key 'ticket' } else { '' }
+    $columns = if ($Entry.Contains('columns')) { @(Read-LdoDetectionExclusionColumn -Reader $Reader -Entry $Entry) } else { @() }
+    if ($Reader.Notes.Count -or $null -eq $kind -or $null -eq $expires) { return $null }
+    [pscustomobject]@{
+        Kind = $kind; Values = [string[]]@($values); Rules = [string[]]@($rules); Reason = $reason; Expires = $expires
+        Ticket = $ticket; Columns = [string[]]@($columns); File = $Reader.File; Places = $Reader.Where
+    }
+}
+
+function Read-LdoDetectionExclusionKind {
+    # Internal: the entry's kind, one of the entity mapping groups; nothing, said why, when not.
+    [OutputType([string])]
+    param([Parameter(Mandatory)][pscustomobject]$Reader, [Parameter(Mandatory)][System.Collections.IDictionary]$Entry)
+
+    if (-not $Entry.Contains('kind')) { return $null }
+    $kind = $Entry['kind']
+    if ($kind -is [string] -and $kind -cin $script:ExclusionKinds) { return $kind }
+    if ($kind -isnot [string]) {
+        Add-LdoDetectionExclusionProblem -Reader $Reader -Place $Reader.Where['kind'] -Message "kind is an entity mapping group, one of $($script:ExclusionKinds -join ', ')"
+        return $null
+    }
+    $close = Get-LdoKqlClosest -Word $kind -Name $script:ExclusionKinds
+    $nearest = if ($null -ne $close) { ": did you mean ${close}?" } else { " (one of $($script:ExclusionKinds -join ', '))" }
+    Add-LdoDetectionExclusionProblem -Reader $Reader -Place $Reader.Where['kind'] -Message "$kind is not an entity mapping group$nearest"
+    return $null
+}
+
+function Read-LdoDetectionExclusionText {
+    # Internal: the entry's Key, text and not empty; with -List, a list of such text, each on
+    # one line, each item's place kept as key.number. Problems are said where they are.
+    [OutputType([string])]
+    param([Parameter(Mandatory)][pscustomobject]$Reader, [Parameter(Mandatory)][System.Collections.IDictionary]$Entry, [Parameter(Mandatory)][string]$Key, [switch]$List)
+
+    if (-not $Entry.Contains($Key)) { if ($List) { return } else { return '' } }
+    $value = $Entry[$Key]
+    if (-not $List) {
+        if ($value -isnot [string] -or -not $value.Trim()) {
+            Add-LdoDetectionExclusionProblem -Reader $Reader -Place (Get-LdoDetectionExclusionPlace -Reader $Reader -Part @($Key)) -Message "$Key is text, and not empty"
+            return ''
+        }
+        return $value
+    }
+    if ($value -isnot [System.Collections.IList] -or $value.Count -eq 0) {
+        Add-LdoDetectionExclusionProblem -Reader $Reader -Place (Get-LdoDetectionExclusionPlace -Reader $Reader -Part @($Key)) -Message "$Key is a list, and not empty"
+        return
+    }
+    for ($number = 0; $number -lt $value.Count; $number++) {
+        $place = Get-LdoDetectionExclusionPlace -Reader $Reader -Part @($Key, $number)
+        $Reader.Where["$Key.$number"] = $place
+        $item = $value[$number]
+        if ($item -isnot [string] -or -not $item.Trim()) {
+            Add-LdoDetectionExclusionProblem -Reader $Reader -Place $place -Message "each of $Key is text, and not empty: quote a number"
+        }
+        elseif ($item.Contains("`n") -or $item.Contains("`r")) {
+            Add-LdoDetectionExclusionProblem -Reader $Reader -Place $place -Message "each of $Key is one line"
+        }
+        else { $item }
+    }
+}
+
+function Read-LdoDetectionExclusionDate {
+    # Internal: the entry's expires, a day written YYYY-MM-DD; nothing, said why, when not.
+    [OutputType([datetime])]
+    param([Parameter(Mandatory)][pscustomobject]$Reader, [Parameter(Mandatory)][System.Collections.IDictionary]$Entry)
+
+    if (-not $Entry.Contains('expires')) { return $null }
+    $value = $Entry['expires']
+    $day = [datetime]::MinValue
+    if ($value -is [string] -and $value -match '^[0-9]{4}-[0-9]{2}-[0-9]{2}\z' -and
+        [datetime]::TryParseExact($value, 'yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$day)) {
+        return $day
+    }
+    Add-LdoDetectionExclusionProblem -Reader $Reader -Place $Reader.Where['expires'] -Message "expires is a date, such as 2027-03-31, not $(ConvertTo-LdoPythonText $value)"
+    return $null
+}
+
+function Read-LdoDetectionExclusionColumn {
+    # Internal: the entry's columns, each a column's name, each problem placed at its own item.
+    [OutputType([string])]
+    param([Parameter(Mandatory)][pscustomobject]$Reader, [Parameter(Mandatory)][System.Collections.IDictionary]$Entry)
+
+    $columns = @(Read-LdoDetectionExclusionText -Reader $Reader -Entry $Entry -Key 'columns' -List)
+    $written = @()
+    if ($Entry['columns'] -is [System.Collections.IList]) { $written = $Entry['columns'] }
+    for ($number = 0; $number -lt $written.Count; $number++) {
+        $column = $written[$number]
+        if ($column -is [string] -and $column -cin $columns -and $column -notmatch '^[A-Za-z_][A-Za-z0-9_]*\z') {
+            Add-LdoDetectionExclusionProblem -Reader $Reader -Place $Reader.Where["columns.$number"] -Message "$column is not a column name"
+        }
+    }
+    $columns
+}
+
+function Get-LdoDetectionRuleName {
+    # Internal: the names an exclusion may give a rule: its id, as the Terraform module keys it
+    # (the rule's id field, or else its file name), and its file name.
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string]$Path, [AllowNull()][object]$Spec)
+
+    $stem = [System.IO.Path]::GetFileNameWithoutExtension($Path)
+    $given = if ($Spec -is [System.Collections.IDictionary] -and $Spec.Contains('id')) { $Spec['id'] }
+    $whole = $given -is [int] -or $given -is [long] -or $given -is [System.Numerics.BigInteger]
+    if ($given -is [bool] -or -not ($given -is [string] -or $whole) -or -not "$given".Trim()) { return $stem }
+    @("$given", $stem) | Select-Object -Unique
+}
+
+function Get-LdoDetectionEntityColumn {
+    # Internal: the columns a rule maps, by kind: each ..._column of each of its entity
+    # mappings, in the order written.
+    [OutputType([System.Collections.Specialized.OrderedDictionary])]
+    param([AllowNull()][object]$Spec)
+
+    $found = [ordered]@{}
+    $alert = if ($Spec -is [System.Collections.IDictionary] -and $Spec.Contains('alert')) { $Spec['alert'] }
+    $mappings = if ($alert -is [System.Collections.IDictionary] -and $alert.Contains('entity_mappings')) { $alert['entity_mappings'] }
+    if ($mappings -isnot [System.Collections.IDictionary]) { return $found }
+    foreach ($kind in $mappings.Keys) {
+        $items = $mappings[$kind]
+        if ($items -isnot [System.Collections.IList]) { continue }
+        foreach ($item in $items) {
+            if ($item -isnot [System.Collections.IDictionary]) { continue }
+            foreach ($key in $item.Keys) {
+                $column = $item[$key]
+                if (-not ($key.EndsWith('_column') -and $column -is [string] -and $column.Trim())) { continue }
+                if (-not $found.Contains($kind)) { $found[$kind] = [System.Collections.Generic.List[string]]::new() }
+                if (-not $found[$kind].Contains($column)) { $found[$kind].Add($column) }
+            }
+        }
+    }
+    return $found
+}
+
+function Get-LdoDetectionExclusionCompared {
+    # Internal: the columns of a rule mapping Columns that Exclusion compares its values with:
+    # those mapped for its kind, narrowed to those it names.
+    [OutputType([string])]
+    param([Parameter(Mandatory)][pscustomobject]$Exclusion, [Parameter(Mandatory)][System.Collections.IDictionary]$Columns)
+
+    if (-not $Columns.Contains($Exclusion.Kind)) { return }
+    foreach ($column in $Columns[$Exclusion.Kind]) {
+        if ($Exclusion.Columns.Count -eq 0 -or $column -cin $Exclusion.Columns) { $column }
+    }
+}
+
+function Test-LdoDetectionExclusionApply {
+    # Internal: whether Exclusion names the rule with Name, or every rule.
+    [OutputType([bool])]
+    param([Parameter(Mandatory)][pscustomobject]$Exclusion, [Parameter(Mandatory)][string[]]$Name)
+
+    return ('*' -cin $Exclusion.Rules) -or [bool]@($Name | Where-Object { $_ -cin $Exclusion.Rules }).Count
+}
+
+function Get-LdoDetectionExclusionWhere {
+    # Internal: the where leaving out what the exclusions in force on Today say, for the rule
+    # with Name mapping Columns: each column once, in order of name, each with every value it is
+    # compared with, lowercased, in order; nothing when none apply. As the Terraform module and
+    # the ldo CLI write it (tests/shared/detection-exclusions.json).
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)][string[]]$Name,
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Columns,
+        [AllowEmptyCollection()][object[]]$Exclusion = @(),
+        [Parameter(Mandatory)][datetime]$Today
+    )
+
+    $byColumn = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.HashSet[string]]]::new([System.StringComparer]::Ordinal)
+    foreach ($entry in $Exclusion) {
+        if ($entry.Expires -lt $Today -or -not (Test-LdoDetectionExclusionApply -Exclusion $entry -Name $Name)) { continue }
+        foreach ($column in @(Get-LdoDetectionExclusionCompared -Exclusion $entry -Columns $Columns)) {
+            if (-not $byColumn.ContainsKey($column)) { $byColumn[$column] = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal) }
+            foreach ($value in $entry.Values) { [void]$byColumn[$column].Add($value.ToLowerInvariant()) }
+        }
+    }
+    if ($byColumn.Count -eq 0) { return '' }
+    [string[]]$names = @($byColumn.Keys)
+    [Array]::Sort($names, [System.StringComparer]::Ordinal)
+    $tests = foreach ($column in $names) {
+        [string[]]$values = @($byColumn[$column])
+        [Array]::Sort($values, [System.StringComparer]::Ordinal)
+        $listed = @($values | ForEach-Object { '@"' + $_.Replace('"', '""') + '"' }) -join ', '
+        "tolower(tostring($column)) !in ($listed)"
+    }
+    return '| where ' + (@($tests) -join ' and ')
+}
+
+function Get-LdoDetectionExclusionProblem {
+    # Internal: what is wrong with the exclusions that could be read, given each rule they could
+    # name (Rules: File and Spec): one past its date, or near it; a rule named that there is
+    # not, or that maps nothing of its kind; a column named that no rule it applies to maps.
+    [OutputType([pscustomobject])]
+    param([AllowEmptyCollection()][object[]]$Exclusion = @(), [AllowEmptyCollection()][object[]]$Rules = @(), [Parameter(Mandatory)][datetime]$Today)
+
+    $known = @(foreach ($rule in $Rules) {
+            [pscustomobject]@{ Names = [string[]]@(Get-LdoDetectionRuleName -Path $rule.File -Spec $rule.Spec); Columns = (Get-LdoDetectionEntityColumn -Spec $rule.Spec) }
+        })
+    foreach ($entry in $Exclusion) {
+        $notes = @(Get-LdoDetectionExclusionDated -Exclusion $entry -Today $Today)
+        $named = @(Get-LdoDetectionExclusionNamed -Exclusion $entry -Known $known)
+        # A column is only worth checking against rules that are there and map the kind.
+        if (-not $named.Count) { $named = @(Get-LdoDetectionExclusionColumned -Exclusion $entry -Known $known) }
+        foreach ($note in @($notes + $named)) {
+            [pscustomobject]@{ File = $entry.File; Line = $note.Line; Column = $note.Column; Severity = $note.Severity; Rule = $note.Rule; Message = $note.Message }
+        }
+    }
+}
+
+function Get-LdoDetectionExclusionAt {
+    # Internal: where Part of an exclusion was written, or the entry when it was not.
+    [OutputType([int[]])]
+    param([Parameter(Mandatory)][pscustomobject]$Exclusion, [Parameter(Mandatory)][string]$Part)
+
+    if ($Exclusion.Places.ContainsKey($Part)) { return , $Exclusion.Places[$Part] }
+    if ($Exclusion.Places.ContainsKey('')) { return , $Exclusion.Places[''] }
+    return , @(1, 1)
+}
+
+function Get-LdoDetectionExclusionDated {
+    # Internal: an exclusion past its date, an error, or within 30 days of it, a warning.
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)][pscustomobject]$Exclusion, [Parameter(Mandatory)][datetime]$Today)
+
+    $place = Get-LdoDetectionExclusionAt -Exclusion $Exclusion -Part 'expires'
+    $day = $Exclusion.Expires.ToString('yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture)
+    if ($Exclusion.Expires -lt $Today) {
+        return New-LdoDetectionExclusionNote -Place $place -Message "expired on $day, so it is not applied: renew it with a new date and reason, or delete it"
+    }
+    $left = ($Exclusion.Expires - $Today).Days
+    if ($left -le $script:ExclusionWarnDays) {
+        $when = if ($left -eq 0) { 'today' } else { "in $left day(s)" }
+        return New-LdoDetectionExclusionNote -Place $place -Severity warning -Message "expires $when, on ${day}: renew it, or let it lapse"
+    }
+}
+
+function Get-LdoDetectionExclusionMapped {
+    # Internal: what a rule must map for Exclusion to apply to it.
+    [OutputType([string])]
+    param([Parameter(Mandatory)][pscustomobject]$Exclusion)
+
+    if ($Exclusion.Columns.Count) { return "$($Exclusion.Columns -join ' or ') as one of its $($Exclusion.Kind)" }
+    return "a column as one of its $($Exclusion.Kind)"
+}
+
+function Get-LdoDetectionExclusionNamed {
+    # Internal: a rule Exclusion names that there is not, or that maps nothing it compares; for
+    # every rule ("*"), that none does.
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)][pscustomobject]$Exclusion, [AllowEmptyCollection()][object[]]$Known = @())
+
+    $mapped = Get-LdoDetectionExclusionMapped -Exclusion $Exclusion
+    if ('*' -cin $Exclusion.Rules) {
+        foreach ($rule in $Known) { if (@(Get-LdoDetectionExclusionCompared -Exclusion $Exclusion -Columns $rule.Columns).Count) { return } }
+        return New-LdoDetectionExclusionNote -Place (Get-LdoDetectionExclusionAt -Exclusion $Exclusion -Part 'rules') -Message "no rule maps $mapped"
+    }
+    [string[]]$every = @(foreach ($rule in $Known) { $rule.Names })
+    for ($number = 0; $number -lt $Exclusion.Rules.Count; $number++) {
+        $name = $Exclusion.Rules[$number]
+        $place = Get-LdoDetectionExclusionAt -Exclusion $Exclusion -Part "rules.$number"
+        $rule = @($Known | Where-Object { $name -cin $_.Names }) | Select-Object -First 1
+        if ($null -eq $rule) {
+            $close = Get-LdoKqlClosest -Word $name -Name $every
+            $nearest = if ($null -ne $close) { ": did you mean ${close}?" } else { '' }
+            New-LdoDetectionExclusionNote -Place $place -Message "no rule is named $name, by its id or its file name$nearest"
+        }
+        elseif (-not @(Get-LdoDetectionExclusionCompared -Exclusion $Exclusion -Columns $rule.Columns).Count) {
+            New-LdoDetectionExclusionNote -Place $place -Message "$name does not map $mapped, so nothing would be left out"
+        }
+    }
+}
+
+function Get-LdoDetectionExclusionColumned {
+    # Internal: each column Exclusion names that no rule it applies to maps for its kind.
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)][pscustomobject]$Exclusion, [AllowEmptyCollection()][object[]]$Known = @())
+
+    $mapped = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    foreach ($rule in $Known) {
+        if ((Test-LdoDetectionExclusionApply -Exclusion $Exclusion -Name $rule.Names) -and $rule.Columns.Contains($Exclusion.Kind)) {
+            foreach ($column in $rule.Columns[$Exclusion.Kind]) { [void]$mapped.Add($column) }
+        }
+    }
+    for ($number = 0; $number -lt $Exclusion.Columns.Count; $number++) {
+        $name = $Exclusion.Columns[$number]
+        if (-not $mapped.Contains($name)) {
+            New-LdoDetectionExclusionNote -Place (Get-LdoDetectionExclusionAt -Exclusion $Exclusion -Part "columns.$number") -Message "no rule it applies to maps $name as one of its $($Exclusion.Kind)"
+        }
+    }
+}
+
+function Get-LdoDetectionFileList {
+    # Internal: each path, a folder standing for every .yaml and .yml file under it, sorted, as
+    # given and once each; What names them in the errors.
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string[]]$Path, [Parameter(Mandatory)][string]$What)
+
+    $files = foreach ($item in $Path) {
+        if (-not (Test-Path -LiteralPath $item)) { throw "Test-LdoDetectionRule: $item does not exist; name $What or a folder of them." }
+        if (Test-Path -LiteralPath $item -PathType Container) {
+            Get-ChildItem -LiteralPath $item -Recurse -File | Where-Object { $_.Extension -in '.yaml', '.yml' } |
+                Sort-Object FullName | ForEach-Object { Join-Path $item ([System.IO.Path]::GetRelativePath((Resolve-Path -LiteralPath $item).ProviderPath, $_.FullName)) }
+        }
+        else { $item }
+    }
+    $files | Select-Object -Unique
+}
+
+function ConvertTo-LdoDetectionDay {
+    # Internal: the day Today names (YYYY-MM-DD), or today's, in UTC.
+    [OutputType([datetime])]
+    param([AllowEmptyString()][string]$Today)
+
+    if (-not $Today) { return [datetime]::UtcNow.Date }
+    $day = [datetime]::MinValue
+    if ($Today -notmatch '^[0-9]{4}-[0-9]{2}-[0-9]{2}\z' -or -not [datetime]::TryParseExact($Today, 'yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$day)) {
+        throw "Test-LdoDetectionRule: -Today is a day written YYYY-MM-DD, such as 2027-03-31, not '$Today'."
+    }
+    return $day
+}
+
+function Get-LdoDetectionRuleQuery {
+    <#
+    .SYNOPSIS
+        Gets each custom detection rule's query as it is deployed: with the exclusions in force
+        appended.
+
+    .DESCRIPTION
+        An exclusion (kind, values, rules, reason, expires, and optionally ticket and columns,
+        in a file under exclusions:) leaves an entity out of the rules it names until the end
+        of the day it expires. The Terraform module appends one line to each tuned rule's
+        query at deploy, comparing each value, in any case, with every column the rule maps
+        for that kind (or those of them columns names):
+
+            | where tolower(tostring(DeviceName)) !in (@"build-agent-01.contoso.com")
+
+        This writes the same line, from the same files, so a query run in advanced hunting
+        (Invoke-LdoDefenderHuntingQuery) or counted over 30 days is the one Defender runs. An
+        exclusion past its date is not applied. A rule with no exclusion in force keeps its
+        query as written. Nothing signs in.
+
+        The twin of the ldo CLI's ldo xdr detections test --exclusions: both, and the
+        Terraform module, meet the shared cases in tests/shared/detection-exclusions.json.
+
+    .PARAMETER Path
+        Rule files, or folders of them (every .yaml and .yml file under each).
+
+    .PARAMETER ExclusionPath
+        Exclusion files, or folders of them. A problem in one throws, at its line and column:
+        Test-LdoDetectionRule -ExclusionPath shows every problem.
+
+    .PARAMETER Today
+        The day (YYYY-MM-DD) to judge which exclusions are in force on. Default: today, in UTC.
+
+    .EXAMPLE
+        Get-LdoDetectionRuleQuery -Path ./rules/endpoint/lolbin-remote-download.yaml -ExclusionPath ./exclusions
+
+    .EXAMPLE
+        (Get-LdoDetectionRuleQuery -Path ./rules -ExclusionPath ./exclusions | Where-Object Excluded).Name
+
+    .OUTPUTS
+        System.Management.Automation.PSCustomObject: File, Name (the rule's id), Query (as
+        deployed) and Excluded (the line appended, empty when none is).
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory, Position = 0)][ValidateNotNullOrEmpty()][string[]]$Path,
+        [string[]]$ExclusionPath = @(),
+        [string]$Today
+    )
+
+    $day = ConvertTo-LdoDetectionDay -Today $Today
+    $files = @(Get-LdoDetectionFileList -Path $Path -What 'rule files')
+    $excluded = @(if ($ExclusionPath) { Get-LdoDetectionFileList -Path $ExclusionPath -What 'exclusion files' })
+    $loaded = Read-LdoDetectionExclusion -Path $excluded
+    $first = @($loaded.Notes | Where-Object Severity -EQ 'error') | Select-Object -First 1
+    if ($first) { throw "$($first.File):$($first.Line):$($first.Column): $($first.Message) (Test-LdoDetectionRule -ExclusionPath shows every problem)" }
+    foreach ($file in $files) {
+        $spec = (Get-LdoYamlPlace -Content (Read-LdoDetectionText -Path $file)).Documents[0]
+        $query = if ($spec -is [System.Collections.IDictionary] -and $spec['query'] -is [string]) { $spec['query'] } else { '' }
+        $names = [string[]]@(Get-LdoDetectionRuleName -Path $file -Spec $spec)
+        $line = Get-LdoDetectionExclusionWhere -Name $names -Columns (Get-LdoDetectionEntityColumn -Spec $spec) -Exclusion $loaded.Exclusions.ToArray() -Today $day
+        # The whitespace the Terraform module's regular expression (RE2's \s) trims first.
+        $deployed = if ($line) { $query.TrimEnd([char[]]" `t`n`f`r") + "`n" + $line } else { $query }
+        [pscustomobject]@{ File = $file; Name = $names[0]; Query = $deployed; Excluded = $line }
+    }
+}
+
 function Test-LdoDetectionRule {
     <#
     .SYNOPSIS
         Checks custom detection rules offline: each continuous (NRT) rule against the limits
-        Defender runs a rule continuously within.
+        Defender runs a rule continuously within, and given the lists, the action types every
+        rule compares and the exclusions kept beside them.
 
     .DESCRIPTION
         A continuous rule (frequency: PT0S, near real time) runs on each event as it arrives, so
@@ -1022,21 +1871,49 @@ function Test-LdoDetectionRule {
         expression written in the query as a quoted string, not verbatim (@"..."); and not
         EmailEvents' LatestDeliveryLocation or LatestDeliveryAction.
 
-        Each problem is returned, and logged as an error, with its file, line and column. A rule
-        on a schedule may use all of KQL and is not checked. Nothing signs in.
+        With -ActionTypePath, each ActionType value a query compares (==, =~, in, startswith and
+        the like) is checked against Defender's list for the tables it reads, with the nearest
+        listed value when it is not there: a rule comparing a value Defender never writes can
+        never fire, and its tests pass regardless. XDRInternals publishes the lists as JSON at
+        https://xdrinternals.com/ActionTypeSchema-latest.json, and a file of your own in the same
+        shape adds any it lacks. A query reading a table with no list (CloudAppEvents) is not
+        checked for them. Hunt files can be checked too: only this applies to them.
+
+        With -ExclusionPath, each exclusion file is checked as it is written (kind, values,
+        rules, reason and expires, and optionally ticket and columns), and each exclusion against
+        the rules checked: one past its date is an error, since it is no longer applied, and one
+        within 30 days of it a warning; so is naming a rule there is not, or one that maps
+        nothing of the exclusion's kind. Check the whole rules folder, so that every rule an
+        exclusion names is among those checked.
+
+        Each problem is returned, and logged, with its file, line and column. A rule on a
+        schedule may use all of KQL. Nothing signs in.
 
         The twin of the ldo CLI's ldo xdr detections check: both meet the same shared cases.
-        Test-LdoDetectionRuleFile, and so Invoke-LdoDetectionGate, fail a rule with a problem
-        here as well.
+        Test-LdoDetectionRuleFile, and so Invoke-LdoDetectionGate, fail a continuous rule with a
+        problem here as well.
 
     .PARAMETER Path
-        Rule files, or folders of them (every .yaml and .yml file under each).
+        Rule or hunt files, or folders of them (every .yaml and .yml file under each).
+
+    .PARAMETER ActionTypePath
+        Lists of each table's action types, JSON or YAML, as XDRInternals publishes them; several
+        are read together.
+
+    .PARAMETER ExclusionPath
+        Exclusion files, or folders of them, checked against the rules.
+
+    .PARAMETER Today
+        The day (YYYY-MM-DD) to judge the exclusions' dates on. Default: today, in UTC.
 
     .EXAMPLE
         Test-LdoDetectionRule -Path ./rules | Format-Table -AutoSize
 
     .EXAMPLE
-        if (Test-LdoDetectionRule -Path ./rules/endpoint) { throw 'a continuous rule would not run continuously' }
+        Test-LdoDetectionRule -Path ./rules, ./hunts -ActionTypePath ./.cache/action-types.json -ExclusionPath ./exclusions
+
+    .EXAMPLE
+        if (Test-LdoDetectionRule -Path ./rules/endpoint | Where-Object Severity -EQ error) { throw 'a rule would not run as written' }
 
     .OUTPUTS
         System.Management.Automation.PSCustomObject: File, Line, Column, Severity, Rule and
@@ -1045,34 +1922,48 @@ function Test-LdoDetectionRule {
     [CmdletBinding()]
     [OutputType([pscustomobject])]
     param(
-        [Parameter(Mandatory, Position = 0)][ValidateNotNullOrEmpty()][string[]]$Path
+        [Parameter(Mandatory, Position = 0)][ValidateNotNullOrEmpty()][string[]]$Path,
+        [string[]]$ActionTypePath = @(),
+        [string[]]$ExclusionPath = @(),
+        [string]$Today
     )
 
-    Install-LdoKustoLanguage | Out-Null
-    $files = foreach ($item in $Path) {
-        if (-not (Test-Path -LiteralPath $item)) { throw "Test-LdoDetectionRule: $item does not exist; name rule files or a folder of them." }
-        if (Test-Path -LiteralPath $item -PathType Container) {
-            Get-ChildItem -LiteralPath $item -Recurse -File | Where-Object { $_.Extension -in '.yaml', '.yml' } |
-                Sort-Object FullName | ForEach-Object { Join-Path $item ([System.IO.Path]::GetRelativePath((Resolve-Path -LiteralPath $item).ProviderPath, $_.FullName)) }
-        }
-        else { $item }
-    }
-    $files = @($files | Select-Object -Unique)
+    $day = ConvertTo-LdoDetectionDay -Today $Today
+    $files = @(Get-LdoDetectionFileList -Path $Path -What 'rule files')
     if ($files.Count -eq 0) { throw 'Test-LdoDetectionRule: there are no rule files to check; name rule files or a folder of them.' }
+    Install-LdoKustoLanguage | Out-Null
+    $listed = if ($ActionTypePath) { Read-LdoDetectionActionType -Path $ActionTypePath }
 
     $continuous = 0
-    $errors = 0
+    $found = [System.Collections.Generic.List[object]]::new()
+    $rules = [System.Collections.Generic.List[object]]::new()
     foreach ($file in $files) {
-        $check = Get-LdoDetectionRuleCheck -Path $file
+        $check = Get-LdoDetectionRuleCheck -Path $file -Listed $listed
         if ($check.Continuous) { $continuous++ }
+        $rules.Add([pscustomobject]@{ File = $file; Spec = $check.Spec })
         foreach ($note in $check.Notes) {
-            $errors++
-            Write-LdoLog -Level ERROR -Message "Detection rule: ${file}:$($note.Line):$($note.Column): $($note.Message)"
-            [pscustomobject]@{ File = $file; Line = $note.Line; Column = $note.Column; Severity = $note.Severity; Rule = $note.Rule; Message = $note.Message }
+            $found.Add([pscustomobject]@{ File = $file; Line = $note.Line; Column = $note.Column; Severity = $note.Severity; Rule = $note.Rule; Message = $note.Message })
         }
     }
-    $level = if ($errors) { 'ERROR' } else { 'SUCCESS' }
-    Write-LdoLog -Level $level -Message "Detection rules: $($files.Count) rule file(s), $continuous continuous: $errors error(s)."
+    $counted = "$($files.Count) rule file(s), $continuous continuous"
+    if ($ExclusionPath) {
+        $loaded = Read-LdoDetectionExclusion -Path @(Get-LdoDetectionFileList -Path $ExclusionPath -What 'exclusion files')
+        foreach ($note in $loaded.Notes) { $found.Add($note) }
+        foreach ($note in @(Get-LdoDetectionExclusionProblem -Exclusion $loaded.Exclusions.ToArray() -Rules $rules.ToArray() -Today $day)) { $found.Add($note) }
+        $counted += ", $($loaded.Exclusions.Count) exclusion(s) in $($loaded.Files) file(s)"
+    }
+
+    $errors = 0
+    $warnings = 0
+    foreach ($note in $found) {
+        if ($note.Severity -eq 'error') { $errors++ } else { $warnings++ }
+        $level = if ($note.Severity -eq 'error') { 'ERROR' } else { 'WARN' }
+        Write-LdoLog -Level $level -Message "Detection rule: $($note.File):$($note.Line):$($note.Column): $($note.Message)"
+        $note
+    }
+    $level = if ($errors) { 'ERROR' } elseif ($warnings) { 'WARN' } else { 'SUCCESS' }
+    $told = if ($warnings) { "$errors error(s), $warnings warning(s)" } else { "$errors error(s)" }
+    Write-LdoLog -Level $level -Message "Detection rules: ${counted}: $told."
 }
 
 function Get-LdoCustomDetectionRule {

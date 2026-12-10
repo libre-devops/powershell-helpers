@@ -15,6 +15,13 @@ BeforeDiscovery {
     $continuous = ConvertFrom-LdoJson -Path (Join-Path $PSScriptRoot 'shared' 'detection-continuous.json')
     $script:continuousQueries = @(foreach ($case in $continuous.cases) { @{ Name = $case.name; Case = $case } })
     $script:continuousRules = @(foreach ($case in $continuous.rules) { @{ Name = $case.name; Case = $case } })
+
+    # The same for the action types a query compares, and for exclusions: the deployed query of
+    # each rule is the one ldo, and the Terraform module, write.
+    $actionTypes = ConvertFrom-LdoJson -Path (Join-Path $PSScriptRoot 'shared' 'detection-action-types.json')
+    $script:actionTypeCases = @(foreach ($case in $actionTypes.cases) { @{ Name = $case.name; Case = $case } })
+    $exclusions = ConvertFrom-LdoJson -Path (Join-Path $PSScriptRoot 'shared' 'detection-exclusions.json')
+    $script:exclusionCases = @(foreach ($case in $exclusions.cases) { @{ Name = $case.name; Case = $case } })
 }
 
 BeforeAll {
@@ -733,5 +740,207 @@ Describe 'Test-LdoDetectionRuleDeployment' -Skip:(-not $yamlReady) {
             Test-LdoDetectionRuleDeployment -Rule $rule -KeepRule | Should -BeTrue
             Should -Invoke Invoke-LdoGraphRequest -Times 1 -Exactly
         }
+    }
+}
+
+Describe 'Action types: the shared cases' -Skip:(-not $kustoReady) {
+
+    BeforeAll {
+        $script:shared = ConvertFrom-LdoJson -Path (Join-Path $PSScriptRoot 'shared' 'detection-action-types.json')
+    }
+
+    It 'finds what ldo finds in <Name>' -ForEach $actionTypeCases {
+        InModuleScope LibreDevOpsHelpers.Kql -Parameters @{ case = $Case; shared = $script:shared } {
+            param($case, $shared)
+            $listed = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.HashSet[string]]]::new([System.StringComparer]::Ordinal)
+            ConvertTo-LdoDetectionActionType -Document $shared.action_types -Source 'shared' -Into $listed
+            $found = @(Get-LdoKqlActionTypeProblem -Query $case.query -Listed $listed | ForEach-Object { , @($_.Line, $_.Column, $_.Severity, $_.Rule, $_.Message) })
+            ($found | ConvertTo-Json -Depth 3 -Compress) | Should -BeExactly (@($case.notes) | ConvertTo-Json -Depth 3 -Compress)
+        }
+    }
+
+    It 'holds the tables with an ActionType column that ldo holds' {
+        InModuleScope LibreDevOpsHelpers.Kql -Parameters @{ shared = $script:shared } {
+            param($shared)
+            @($script:ActionTypeTables | Sort-Object -CaseSensitive) | Should -BeExactly @($shared.tables_with_action_type)
+        }
+    }
+}
+
+Describe 'Exclusions: the shared cases' -Skip:(-not $kustoReady) {
+
+    BeforeEach {
+        $script:folder = Join-Path $TestDrive ('case-' + [guid]::NewGuid())
+        $script:rules = Join-Path $script:folder 'rules'
+        $script:excluded = Join-Path $script:folder 'exclusions.yaml'
+    }
+
+    It 'writes the query ldo and the Terraform module deploy in <Name>' -ForEach $exclusionCases {
+        # JSON is YAML, so each rule and the exclusions are written as the case holds them.
+        foreach ($rule in $Case.rules) {
+            $file = Join-Path $script:rules $rule.file
+            New-Item -ItemType Directory -Path (Split-Path $file) -Force | Out-Null
+            [System.IO.File]::WriteAllText($file, ($rule.rule | ConvertTo-Json -Depth 20))
+        }
+        [System.IO.File]::WriteAllText($script:excluded, (@{ exclusions = $Case.exclusions } | ConvertTo-Json -Depth 20))
+        $deployed = @(Get-LdoDetectionRuleQuery -Path $script:rules -ExclusionPath $script:excluded -Today $Case.today)
+        $deployed | Should -HaveCount @($Case.rules).Count
+        foreach ($rule in $deployed) {
+            $rule.Query | Should -BeExactly $Case.queries[$rule.Name]
+        }
+        $found = @(Test-LdoDetectionRule -Path $script:rules -ExclusionPath $script:excluded -Today $Case.today 6> $null |
+                Where-Object { $_.Message -notmatch '^expire[sd] ' })
+        $found | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Action types and exclusions in Test-LdoDetectionRule' -Skip:(-not $kustoReady) {
+
+    BeforeEach {
+        $script:folder = Join-Path $TestDrive ('rules-' + [guid]::NewGuid())
+        $script:rules = Join-Path $script:folder 'rules'
+        New-Item -ItemType Directory -Path (Join-Path $script:rules 'identity') | Out-Null
+        $script:rule = Join-Path $script:rules 'identity' 'group-added.yaml'
+        Set-Content -Path $script:rule -Value @'
+frequency: PT1H
+query: |
+  IdentityDirectoryEvents
+  | where ActionType == "SID History changed"
+  | project Timestamp, ReportId, TargetAccountUpn
+alert:
+  entity_mappings:
+    accounts:
+      - upn_column: TargetAccountUpn
+'@
+        $script:listed = Join-Path $script:folder 'action-types.json'
+        Set-Content -Path $script:listed -Value '[{"TableName": "IdentityDirectoryEvents", "ActionTypes": ["SID-History changed"]}]'
+        $script:more = Join-Path $script:folder 'more.yaml'
+        Set-Content -Path $script:more -Value "- tableName: IdentityDirectoryEvents`n  actionTypes: [Group Membership changed]"
+        $script:excluded = Join-Path $script:folder 'exclusions.yaml'
+    }
+
+    It 'finds an action type Defender never writes, at its place in the file, with the one meant' {
+        $found = @(Test-LdoDetectionRule -Path $script:rules -ActionTypePath $script:listed 6> $null)
+        $found | Should -HaveCount 1
+        "$($found[0].Line):$($found[0].Column) $($found[0].Rule)" | Should -Be '4:25 action-type'
+        $found[0].Message | Should -BeExactly '"SID History changed" is not an action type of IdentityDirectoryEvents, as Defender''s schema lists them: did you mean "SID-History changed"?'
+    }
+
+    It 'reads several lists together, JSON and YAML, keys in any case' {
+        (Get-Content -Raw $script:rule).Replace('SID History changed', 'Group Membership changed') | Set-Content -Path $script:rule
+        Test-LdoDetectionRule -Path $script:rules -ActionTypePath $script:listed, $script:more 6> $null | Should -BeNullOrEmpty
+        { Test-LdoDetectionRule -Path $script:rules -ActionTypePath (Join-Path $script:folder 'none.json') } | Should -Throw '*does not exist*'
+        Set-Content -Path $script:more -Value '{"tables": {"no": "list"}}'
+        { Test-LdoDetectionRule -Path $script:rules -ActionTypePath $script:more } | Should -Throw "*is not a list of tables' action types*"
+    }
+
+    It 'checks each exclusion against the rules and the calendar, a warning near its date' {
+        Set-Content -Path $script:excluded -Value @'
+exclusions:
+  - kind: accounts
+    values: [svc-backup@contoso.com]
+    rules: [group-aded]
+    reason: The backup service.
+    expires: "2027-01-01"
+  - kind: accounts
+    values: [svc-sync@contoso.com]
+    rules: [group-added]
+    reason: The directory sync.
+    expires: "2027-01-20"
+'@
+        InModuleScope LibreDevOpsHelpers.Kql -Parameters @{ rules = $script:rules; excluded = $script:excluded } {
+            param($rules, $excluded)
+            Mock Write-LdoLog {}
+            $found = @(Test-LdoDetectionRule -Path $rules -ExclusionPath $excluded -Today 2027-01-15)
+            $rows = @($found | ForEach-Object { "$($_.Line):$($_.Column) $($_.Severity) $($_.Message)" })
+            $rows | Should -BeExactly @(
+                '6:14 error expired on 2027-01-01, so it is not applied: renew it with a new date and reason, or delete it',
+                '4:13 error no rule is named group-aded, by its id or its file name: did you mean group-added?',
+                '11:14 warning expires in 5 day(s), on 2027-01-20: renew it, or let it lapse'
+            )
+            Should -Invoke Write-LdoLog -ParameterFilter { $Level -eq 'ERROR' -and $Message -eq 'Detection rules: 1 rule file(s), 0 continuous, 2 exclusion(s) in 1 file(s): 2 error(s), 1 warning(s).' }
+        }
+    }
+
+    It 'refuses a day that is not one' {
+        { Test-LdoDetectionRule -Path $script:rules -Today '15/01/2027' } | Should -Throw '*YYYY-MM-DD*'
+    }
+}
+
+Describe 'Exclusions as they are written' {
+
+    BeforeEach {
+        $script:file = Join-Path $TestDrive ('exclusions-' + [guid]::NewGuid() + '.yaml')
+    }
+
+    It 'places each problem in an entry as ldo does, and leaves the entry out' {
+        # The same file, and the same rows, as the ldo CLI's tests/microsoft/detections/test_exclusions.py.
+        $text = @'
+exclusions:
+  - kind: acounts
+    values: [x, 12, "two\nlines", ""]
+    rules: ["*", group-added]
+    reason: ""
+    expires: 2026-02-30
+    owner: me
+    columns: [Bad Name]
+  - kind: hosts
+  - just a value
+  - kind: urls
+    values: []
+    rules: [a]
+    reason: [not, text]
+    expires: 20270101
+version: 2
+'@
+        [System.IO.File]::WriteAllText($script:file, $text.Replace("`r`n", "`n") + "`n")
+        InModuleScope LibreDevOpsHelpers.Kql -Parameters @{ file = $script:file } {
+            param($file)
+            $loaded = Read-LdoDetectionExclusion -Path $file
+            $loaded.Exclusions | Should -BeNullOrEmpty
+            @($loaded.Notes | ForEach-Object { "$($_.Line):$($_.Column) $($_.Message)" }) | Should -BeExactly @(
+                '16:1 unknown key version: write exclusions: followed by a list of entries, each with kind, values, rules, reason, expires',
+                '2:11 acounts is not an entity mapping group: did you mean accounts?',
+                '3:17 each of values is text, and not empty: quote a number',
+                '3:21 each of values is one line',
+                '3:35 each of values is text, and not empty: quote a number',
+                '4:12 "*" means every rule: write it alone',
+                '5:13 reason is text, and not empty',
+                "6:14 expires is a date, such as 2027-03-31, not '2026-02-30'",
+                '7:5 unknown key owner: an exclusion has kind, values, rules, reason, expires, ticket, columns',
+                '8:15 Bad Name is not a column name',
+                '9:5 the exclusion has no values',
+                '9:5 the exclusion has no rules',
+                '9:5 the exclusion has no reason',
+                '9:5 the exclusion has no expires',
+                '10:5 an exclusion is a mapping: write exclusions: followed by a list of entries, each with kind, values, rules, reason, expires',
+                '12:13 values is a list, and not empty',
+                '14:13 reason is text, and not empty',
+                '15:14 expires is a date, such as 2027-03-31, not 20270101'
+            )
+        }
+    }
+
+    It 'names a rule by its id and its file name' -ForEach @(
+        @{ Spec = @{}; Names = 'group-added' }
+        @{ Spec = @{ id = 'rule-7' }; Names = 'rule-7 group-added' }
+        @{ Spec = @{ id = [long]4021 }; Names = '4021 group-added' }
+        @{ Spec = @{ id = 'group-added' }; Names = 'group-added' }
+        @{ Spec = @{ id = $true }; Names = 'group-added' }
+        @{ Spec = @{ id = '  ' }; Names = 'group-added' }
+    ) {
+        InModuleScope LibreDevOpsHelpers.Kql -Parameters @{ spec = $Spec } {
+            param($spec)
+            (Get-LdoDetectionRuleName -Path (Join-Path 'identity' 'group-added.yaml') -Spec $spec) -join ' '
+        } | Should -BeExactly $Names
+    }
+
+    It 'leaves a query alone with no exclusion in force, and refuses a file with a problem' {
+        $rules = Join-Path $TestDrive ('rules-' + [guid]::NewGuid())
+        New-Item -ItemType Directory -Path $rules | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $rules 'rule.yaml'), "query: |`n  IdentityInfo`n  | project Timestamp`n")
+        (Get-LdoDetectionRuleQuery -Path $rules).Query | Should -BeExactly "IdentityInfo`n| project Timestamp`n"
+        [System.IO.File]::WriteAllText($script:file, "exclusions:`n  - kind: hostz`n    values: [a]`n    rules: [rule]`n    reason: A reason.`n    expires: `"2027-06-30`"`n")
+        { Get-LdoDetectionRuleQuery -Path $rules -ExclusionPath $script:file } | Should -Throw '*:2:11: hostz is not an entity mapping group*'
     }
 }
