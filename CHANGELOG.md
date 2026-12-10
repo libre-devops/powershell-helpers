@@ -2,7 +2,7 @@
 
 All notable changes to LibreDevOpsHelpers are recorded here.
 
-## Unreleased
+## 3.4.1
 
 ### Fixed
 - `Test-LdoDetectionRule -ActionTypePath` no longer reports an empty value as an unknown action
