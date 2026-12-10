@@ -2,7 +2,7 @@
 
 All notable changes to LibreDevOpsHelpers are recorded here.
 
-## Unreleased
+## 3.4.0
 
 ### Added
 - `Test-LdoDetectionRule -ActionTypePath`: each `ActionType` value a rule or hunt compares (`==`,
