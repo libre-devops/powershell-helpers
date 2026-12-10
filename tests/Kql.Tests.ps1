@@ -749,6 +749,20 @@ Describe 'Action types: the shared cases' -Skip:(-not $kustoReady) {
         $script:shared = ConvertFrom-LdoJson -Path (Join-Path $PSScriptRoot 'shared' 'detection-action-types.json')
     }
 
+    It 'reads a string as Kusto reads it: <Written>' -ForEach @(
+        @{ Written = '"a\"b\\c\n"'; Value = "a`"b\c`n" }
+        @{ Written = "'it\'s'"; Value = "it's" }
+        @{ Written = '@"C:\x ""q"""'; Value = 'C:\x "q"' }
+        @{ Written = "h@'x''y'"; Value = "x'y" }
+        @{ Written = '"\q"'; Value = 'q' }
+        @{ Written = '"\u00e9\x41\a\0\u12"'; Value = "$([char]0xE9)A`a`0u12" }
+    ) {
+        InModuleScope LibreDevOpsHelpers.Kql -Parameters @{ written = $Written; value = $Value } {
+            param($written, $value)
+            Get-LdoKqlStringValue -Text $written | Should -BeExactly $value
+        }
+    }
+
     It 'finds what ldo finds in <Name>' -ForEach $actionTypeCases {
         InModuleScope LibreDevOpsHelpers.Kql -Parameters @{ case = $Case; shared = $script:shared } {
             param($case, $shared)
@@ -918,6 +932,62 @@ version: 2
                 '14:13 reason is text, and not empty',
                 '15:14 expires is a date, such as 2027-03-31, not 20270101'
             )
+        }
+    }
+
+    It 'has a word Terraform reads as true or false quoted' -ForEach @(
+        @{ Written = "values: [yes, 'yes', `"on`", Off]"; Notes = @("3:14 error yes is true to Terraform's yamldecode, not text: quote it", "3:32 error Off is false to Terraform's yamldecode, not text: quote it") }
+        @{ Written = "values:`n      - n`n      - nobody@contoso.com"; Notes = @("4:9 error n is false to Terraform's yamldecode, not text: quote it") }
+        @{ Written = "values: [svc-backup@contoso.com]`n    columns: [ON]"; Notes = @("4:15 error ON is true to Terraform's yamldecode, not text: quote it") }
+        @{ Written = "values: [yEs, 'no', True-ish]"; Notes = @() }
+    ) {
+        # The module is given true or false by yamldecode, and refuses it.
+        [System.IO.File]::WriteAllText($script:file, "exclusions:`n  - kind: accounts`n    $Written`n    rules: [group-added]`n    reason: The backup service.`n    expires: 2027-06-30`n")
+        InModuleScope LibreDevOpsHelpers.Kql -Parameters @{ file = $script:file; notes = $Notes } {
+            param($file, $notes)
+            $loaded = Read-LdoDetectionExclusion -Path $file
+            @($loaded.Notes | ForEach-Object { "$($_.Line):$($_.Column) $($_.Severity) $($_.Message)" }) | Should -BeExactly $notes
+            $loaded.Exclusions.Count | Should -Be $(if ($notes.Count) { 0 } else { 1 })
+        }
+    }
+
+    It 'refuses a second document, as Terraform refuses the file' {
+        $entry = "exclusions:`n  - kind: accounts`n    values: [svc-backup@contoso.com]`n    rules: [group-added]`n    reason: The backup service.`n    expires: 2027-06-30`n"
+        [System.IO.File]::WriteAllText($script:file, $entry + "---`n" + $entry)
+        InModuleScope LibreDevOpsHelpers.Kql -Parameters @{ file = $script:file } {
+            param($file)
+            $loaded = Read-LdoDetectionExclusion -Path $file
+            $loaded.Exclusions | Should -BeNullOrEmpty
+            @($loaded.Notes | ForEach-Object { "$($_.Line):$($_.Column) $($_.Severity) $($_.Message)" }) | Should -BeExactly @(
+                '8:1 error an exclusions file holds one document, and Terraform refuses a second: move its entries into the list above, or a file of their own'
+            )
+        }
+    }
+
+    It 'judges a name two rules share by each of them' {
+        # remote-desktop is one rule's id and another's file name: the exclusion is applied to
+        # both, so it is only a problem when neither maps an account.
+        [System.IO.File]::WriteAllText($script:file, "exclusions:`n  - kind: accounts`n    values: [svc-backup@contoso.com]`n    rules: [remote-desktop]`n    reason: The backup service.`n    expires: 2027-06-30`n")
+        InModuleScope LibreDevOpsHelpers.Kql -Parameters @{ file = $script:file } {
+            param($file)
+            $loaded = Read-LdoDetectionExclusion -Path $file
+            $day = [datetime]::new(2027, 1, 15)
+            $rdp = [pscustomobject]@{ File = 'rules/network/rdp.yaml'; Spec = @{ id = 'remote-desktop'; alert = @{ entity_mappings = @{ hosts = @(@{ name_column = 'DeviceName' }) } } } }
+            $other = [pscustomobject]@{ File = 'rules/identity/remote-desktop.yaml'; Spec = @{ alert = @{ entity_mappings = @{ accounts = @(@{ upn_column = 'AccountUpn' }) } } } }
+            @(Get-LdoDetectionExclusionProblem -Exclusion $loaded.Exclusions.ToArray() -Rules @($rdp) -Today $day).Message | Should -BeLike '*does not map*'
+            Get-LdoDetectionExclusionProblem -Exclusion $loaded.Exclusions.ToArray() -Rules @($rdp, $other) -Today $day | Should -BeNullOrEmpty
+            Get-LdoDetectionExclusionProblem -Exclusion $loaded.Exclusions.ToArray() -Rules @($other, $rdp) -Today $day | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'orders text by code point, as the ldo CLI and Terraform sort it' {
+        InModuleScope LibreDevOpsHelpers.Kql {
+            $astral = [char]::ConvertFromUtf32(0x1F600)
+            Compare-LdoKqlCodePoint -First "$([char]0xFF41)" -Second $astral | Should -Be -1
+            Compare-LdoKqlCodePoint -First $astral -Second 'z' | Should -Be 1
+            Compare-LdoKqlCodePoint -First 'ab' -Second 'a' | Should -Be 1
+            Compare-LdoKqlCodePoint -First 'a' -Second 'a' | Should -Be 0
+            Compare-LdoKqlCodePoint -First $astral -Second ([char]::ConvertFromUtf32(0x1F601)) | Should -Be -1
         }
     }
 

@@ -2,6 +2,20 @@
 
 All notable changes to LibreDevOpsHelpers are recorded here.
 
+## Unreleased
+
+### Fixed
+- `Test-LdoDetectionRule -ActionTypePath` no longer reports an empty value as an unknown action
+  type (`ActionType != ""` asks whether there is one), and reads a character written by its code
+  in a compared string (`\u0043`, `\x43`) as Kusto reads it.
+- `Test-LdoDetectionRule -ExclusionPath`: a name that is one rule's id and another's file name is
+  judged by both, as it is applied to both, and not by the first alone; and a second YAML document
+  in an exclusions file is an error, where it had been ignored: Terraform refuses the file. An
+  unquoted `yes`, `no`, `on` or `off` (or `y`, `n`) among an exclusion's `values`, `rules` or
+  `columns` is an error too: Terraform reads it as true or false, and the module refuses it.
+- `Get-LdoDetectionRuleQuery` lists a column's values in order of code point, as the ldo CLI and
+  the Terraform module do: a character past U+FFFF had been listed before those from U+E000.
+
 ## 3.4.0
 
 ### Added

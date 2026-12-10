@@ -1197,18 +1197,29 @@ function Get-LdoKqlStringValue {
         return $Text.Substring(2, $Text.Length - 3).Replace($quote + $quote, $quote)
     }
     if ($Text.StartsWith('```') -or $Text.StartsWith('~~~')) { return $Text.Substring(3, $Text.Length - 6) }
+    # What Kusto reads after a backslash (asked of the emulator): n, t, r, a, b, f, v and 0, a
+    # quote or a backslash as itself, and a character by its code, \uXXXX or \xXX.
     $body = $Text.Substring(1, $Text.Length - 2)
     $out = [System.Text.StringBuilder]::new()
     for ($i = 0; $i -lt $body.Length; $i++) {
-        if ($body[$i] -ceq '\' -and $i + 1 -lt $body.Length) {
-            $next = [string]$body[$i + 1]
-            $escaped = switch -CaseSensitive ($next) { 'n' { "`n" } 't' { "`t" } 'r' { "`r" } default { $next } }
-            [void]$out.Append($escaped)
-            $i++
-        }
-        else {
+        if ($body[$i] -cne '\' -or $i + 1 -ge $body.Length) {
             [void]$out.Append($body[$i])
+            continue
         }
+        $coded = [regex]::Match($body.Substring($i + 1), '\A(?:u([0-9A-Fa-f]{4})|x([0-9A-Fa-f]{2}))')
+        if ($coded.Success) {
+            $digits = if ($coded.Groups[1].Success) { $coded.Groups[1].Value } else { $coded.Groups[2].Value }
+            [void]$out.Append([char][Convert]::ToInt32($digits, 16))
+            $i += $coded.Length
+            continue
+        }
+        $next = [string]$body[$i + 1]
+        $escaped = switch -CaseSensitive ($next) {
+            'n' { "`n" } 't' { "`t" } 'r' { "`r" } 'a' { "`a" } 'b' { "`b" } 'f' { "`f" } 'v' { "`v" } '0' { "`0" }
+            default { $next }
+        }
+        [void]$out.Append($escaped)
+        $i++
     }
     return $out.ToString()
 }
@@ -1267,10 +1278,12 @@ function Get-LdoKqlActionTypeCompared {
 }
 
 function Get-LdoKqlActionTypeUnknown {
-    # Internal: why Value is no action type of the tables Named, or nothing when it is one.
+    # Internal: why Value is no action type of the tables Named, or nothing when it is one. An
+    # empty value is no action type meant: ActionType != "" asks whether there is one.
     [OutputType([string])]
     param([Parameter(Mandatory)][string]$Operator, [AllowEmptyString()][string]$Value, [AllowEmptyCollection()][string[]]$Values, [string]$Named)
 
+    if (-not $Value) { return '' }
     $part = Get-LdoKqlActionTypePart -Operator $Operator
     if ($part) {
         $folded = if ($part.Sensitive) { $Value } else { $Value.ToLowerInvariant() }
@@ -1393,9 +1406,19 @@ function Read-LdoDetectionExclusionFile {
     catch {
         return New-LdoDetectionExclusionNote -Place @(1, 1) -Message $_.Exception.Message
     }
-    $unreadable = @(Test-LdoYaml -Content $text | Where-Object Severity -EQ 'error') | Select-Object -First 1
+    $written = @(Test-LdoYaml -Content $text)
+    $unreadable = @($written | Where-Object Severity -EQ 'error') | Select-Object -First 1
     if ($unreadable) { return New-LdoDetectionExclusionNote -Place @($unreadable.Line, $unreadable.Column) -Message $unreadable.Message }
+    # Where a word is written plain that Terraform's yamldecode reads as true or false.
+    $words = [System.Collections.Generic.HashSet[string]]::new()
+    foreach ($note in $written) {
+        if ($note.Rule -ceq 'boolean-word') { [void]$words.Add("$($note.Line):$($note.Column)") }
+    }
     $places = Get-LdoYamlPlace -Content $text
+    if ($places.Documents.Count -gt 1) {
+        # Terraform's yamldecode refuses the whole file, so nothing in it would deploy.
+        return New-LdoDetectionExclusionNote -Place $places.At(@(), $false, 1) -Message 'an exclusions file holds one document, and Terraform refuses a second: move its entries into the list above, or a file of their own'
+    }
     $document = $places.Documents[0]
     $entries = $null
     if ($document -is [System.Collections.IDictionary] -and $document.Contains('exclusions')) { $entries = $document['exclusions'] }
@@ -1406,7 +1429,7 @@ function Read-LdoDetectionExclusionFile {
         New-LdoDetectionExclusionNote -Place $places.At(@($extra), $true) -Message "unknown key ${extra}: $script:ExclusionShape"
     }
     for ($index = 0; $index -lt $entries.Count; $index++) {
-        $reader = [pscustomobject]@{ File = $Path; Places = $places; Index = $index; Notes = [System.Collections.Generic.List[object]]::new(); Where = @{} }
+        $reader = [pscustomobject]@{ File = $Path; Places = $places; Index = $index; Notes = [System.Collections.Generic.List[object]]::new(); Where = @{}; Words = $words }
         $reader.Where[''] = $places.At(@('exclusions', $index), $true)
         $exclusion = Read-LdoDetectionExclusionEntry -Reader $reader -Entry $entries[$index]
         $reader.Notes | Sort-Object -Property Line, Column -Stable
@@ -1523,6 +1546,12 @@ function Read-LdoDetectionExclusionText {
         elseif ($item.Contains("`n") -or $item.Contains("`r")) {
             Add-LdoDetectionExclusionProblem -Reader $Reader -Place $place -Message "each of $Key is one line"
         }
+        elseif ($Reader.Words.Contains("$($place[0]):$($place[1])")) {
+            # The module, reading the file with yamldecode, is given true or false, and refuses
+            # it: what is left out must be what was written.
+            $word = if ($item -cin 'y', 'Y', 'yes', 'Yes', 'YES', 'on', 'On', 'ON') { 'true' } else { 'false' }
+            Add-LdoDetectionExclusionProblem -Reader $Reader -Place $place -Message "$item is $word to Terraform's yamldecode, not text: quote it"
+        }
         else { $item }
     }
 }
@@ -1619,6 +1648,23 @@ function Test-LdoDetectionExclusionApply {
     return ('*' -cin $Exclusion.Rules) -or [bool]@($Name | Where-Object { $_ -cin $Exclusion.Rules }).Count
 }
 
+function Compare-LdoKqlCodePoint {
+    # Internal: First against Second in order of code point, as the ldo CLI and Terraform
+    # sort text: less than, equal to or more than zero. Ordinal order is by UTF-16 code unit,
+    # which puts a character past U+FFFF (a surrogate pair) before those from U+E000.
+    [OutputType([int])]
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$First, [Parameter(Mandatory)][AllowEmptyString()][string]$Second)
+
+    $shared = [Math]::Min($First.Length, $Second.Length)
+    for ($i = 0; $i -lt $shared; $i++) {
+        if ($First[$i] -ceq $Second[$i]) { continue }
+        $paired = [char]::IsSurrogate($First[$i])
+        if ($paired -ne [char]::IsSurrogate($Second[$i])) { return $(if ($paired) { 1 } else { -1 }) }
+        return [Math]::Sign([int]$First[$i] - [int]$Second[$i])
+    }
+    return [Math]::Sign($First.Length - $Second.Length)
+}
+
 function Get-LdoDetectionExclusionWhere {
     # Internal: the where leaving out what the exclusions in force on Today say, for the rule
     # with Name mapping Columns: each column once, in order of name, each with every value it is
@@ -1637,6 +1683,8 @@ function Get-LdoDetectionExclusionWhere {
         if ($entry.Expires -lt $Today -or -not (Test-LdoDetectionExclusionApply -Exclusion $entry -Name $Name)) { continue }
         foreach ($column in @(Get-LdoDetectionExclusionCompared -Exclusion $entry -Columns $Columns)) {
             if (-not $byColumn.ContainsKey($column)) { $byColumn[$column] = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal) }
+            # As Kusto's tolower lowers it, which the line compares it with: each character on
+            # its own, and the dotted capital I kept. .NET's invariant lowering is the same.
             foreach ($value in $entry.Values) { [void]$byColumn[$column].Add($value.ToLowerInvariant()) }
         }
     }
@@ -1645,7 +1693,7 @@ function Get-LdoDetectionExclusionWhere {
     [Array]::Sort($names, [System.StringComparer]::Ordinal)
     $tests = foreach ($column in $names) {
         [string[]]$values = @($byColumn[$column])
-        [Array]::Sort($values, [System.StringComparer]::Ordinal)
+        [Array]::Sort($values, [System.Comparison[string]] { param($first, $second) Compare-LdoKqlCodePoint -First $first -Second $second })
         $listed = @($values | ForEach-Object { '@"' + $_.Replace('"', '""') + '"' }) -join ', '
         "tolower(tostring($column)) !in ($listed)"
     }
@@ -1724,13 +1772,15 @@ function Get-LdoDetectionExclusionNamed {
     for ($number = 0; $number -lt $Exclusion.Rules.Count; $number++) {
         $name = $Exclusion.Rules[$number]
         $place = Get-LdoDetectionExclusionAt -Exclusion $Exclusion -Part "rules.$number"
-        $rule = @($Known | Where-Object { $name -cin $_.Names }) | Select-Object -First 1
-        if ($null -eq $rule) {
+        # A name can be one rule's id and another's file name: it is applied to each, so it is
+        # a problem only when none of them maps what it compares, as the module has it.
+        $named = @($Known | Where-Object { $name -cin $_.Names })
+        if ($named.Count -eq 0) {
             $close = Get-LdoKqlClosest -Word $name -Name $every
             $nearest = if ($null -ne $close) { ": did you mean ${close}?" } else { '' }
             New-LdoDetectionExclusionNote -Place $place -Message "no rule is named $name, by its id or its file name$nearest"
         }
-        elseif (-not @(Get-LdoDetectionExclusionCompared -Exclusion $Exclusion -Columns $rule.Columns).Count) {
+        elseif (-not @($named | Where-Object { @(Get-LdoDetectionExclusionCompared -Exclusion $Exclusion -Columns $_.Columns).Count }).Count) {
             New-LdoDetectionExclusionNote -Place $place -Message "$name does not map $mapped, so nothing would be left out"
         }
     }
