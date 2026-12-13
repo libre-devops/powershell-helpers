@@ -184,6 +184,31 @@ Temporary network access rules for storage accounts.
 Network security group rule management.
 - `Add-LdoNsgCurrentIpRule`, `Remove-LdoNsgRule`
 
+### AzurePolicy
+Azure Policy definitions, offline. Each is the twin of an `ldo azure policy` command, and both
+meet the shared cases in `tests/shared/policy-eval.json`; the aliases file and the YAML test files
+are the ldo CLI's, so one policy library is tested by either.
+- `Test-LdoAzurePolicyDefinition` evaluates a definition (the whole of it, its properties or its
+  rule alone, in JSON or YAML) against resources as Resource Manager returns them, in Azure's
+  order: the effect, the mode, whether the rule applies, then the rule. Each resource's outcome is
+  the effect Azure applies, `compliant`, `not_applicable`, `Disabled` or `failed` (a function that
+  fails, which denies a request), with the reason, the resource as Append or Modify leaves it, and
+  with `-Explain` each condition evaluated, at its line and column.
+- `Invoke-LdoAzurePolicyTest` runs each definition's test cases (a YAML file of its name under the
+  tests folder) and gives each case's result; a missing test file, or a problem in one, fails at
+  its line and column.
+- `Get-LdoAzurePolicyAlias` reads the aliases of resource types from the providers API through
+  `az rest`, and with `-SavePath` adds them to the aliases file the other two read, so nothing
+  else reads from Azure.
+
+```powershell
+Get-LdoAzurePolicyAlias -Type Microsoft.Storage/storageAccounts, Microsoft.Network -SavePath ./tests/aliases.json
+az resource list -g rg-app -o json | ConvertFrom-Json |
+    Test-LdoAzurePolicyDefinition -Path ./definitions/require-tag.json -AliasPath ./tests/aliases.json -Parameter @{ effect = 'Deny' } |
+    Where-Object Acts
+Invoke-LdoAzurePolicyTest -Path ./library/definitions -TestPath ./tests/definitions -AliasPath ./tests/aliases.json
+```
+
 ### AzureFunctionApps
 Function app packaging, deployment, settings, and access rules.
 - `Compress-LdoFunctionAppSource`, `Invoke-LdoFunctionAppZipDeploy`,

@@ -31,8 +31,8 @@ Invoke-Pester ./tests/Logger.Tests.ps1
 roughly: reading and repairing JSON (`json.json`), field paths (`paths.json`), merging
 (`merge.json`), patching it (`json-patch.json`), checking it against a JSON Schema
 (`json-schema.json`), writing YAML (`yaml-write.json`), reading it (`yaml-read.json`), checking
-it (`yaml-check.json`) and reading Logic Apps' expressions (`wdl-expressions.json`). They are
-copied from ldo-cli's
+it (`yaml-check.json`), reading Logic Apps' expressions (`wdl-expressions.json`) and
+evaluating Azure Policy definitions (`policy-eval.json`). They are copied from ldo-cli's
 `tests/fakes/shared`, which is where they change; copy them here again after a change, and never
 edit them only here.
 

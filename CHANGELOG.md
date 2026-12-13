@@ -2,6 +2,19 @@
 
 All notable changes to LibreDevOpsHelpers are recorded here.
 
+## Unreleased
+
+### Added
+- The AzurePolicy module: Azure Policy definitions evaluated and tested offline, each the twin of
+  an `ldo azure policy` command, meeting the same shared cases (`tests/shared/policy-eval.json`).
+  `Test-LdoAzurePolicyDefinition` gives what Azure would do to each resource (the effect it
+  applies, `compliant`, `not_applicable`, `Disabled` or `failed`) and why, the resource as Append
+  or Modify leaves it, and with `-Explain` each condition evaluated at its line and column.
+  `Invoke-LdoAzurePolicyTest` runs each definition's YAML test cases, the ldo CLI's format, so one
+  policy library is tested by either. `Get-LdoAzurePolicyAlias` reads resource types' aliases
+  from the providers API through `az rest`, and with `-SavePath` adds them to the aliases file the
+  other two read, in the ldo CLI's shape.
+
 ## 3.4.1
 
 ### Fixed
