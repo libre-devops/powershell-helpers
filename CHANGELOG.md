@@ -2,7 +2,7 @@
 
 All notable changes to LibreDevOpsHelpers are recorded here.
 
-## Unreleased
+## 3.6.0
 
 ### Added
 - `Invoke-LdoDefenderPivot`, the twin of `ldo xdr pivot`: where an IP address, a file's hash (MD5,
