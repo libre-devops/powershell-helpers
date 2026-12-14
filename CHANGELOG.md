@@ -2,6 +2,21 @@
 
 All notable changes to LibreDevOpsHelpers are recorded here.
 
+## Unreleased
+
+### Added
+- `Invoke-LdoDefenderPivot`, the twin of `ldo xdr pivot`: where an IP address, a file's hash (MD5,
+  SHA-1 or SHA-256, told apart by length) or a user has been seen in Defender XDR. It writes one
+  advanced hunting query over every table with a column for the kind, runs it through
+  `Invoke-LdoDefenderHuntingQuery`, and returns each table and column an indicator was seen in,
+  with how many events and the first and the last. An IPv4 address is also looked for as IPv6
+  writes it, and counted as one. A table or a column the tenant does not have is skipped and named
+  in the log, and it throws when none of the tables could be searched. `-Table` narrows it,
+  `-Start` and `-End` set the window (the last 7 days by default), `-ShowQuery` returns the KQL
+  and runs nothing, and `-Detailed` returns what was searched beside the sightings. It meets the
+  shared cases the ldo CLI meets (`tests/shared/pivot.json`), and holds the same tables and
+  columns (`pivot-tables.json`, beside the module).
+
 ## 3.5.0
 
 ### Added

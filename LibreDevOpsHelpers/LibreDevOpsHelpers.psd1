@@ -236,6 +236,7 @@
         'Invoke-LdoDefenderAvScan',
         'Invoke-LdoDefenderDeviceIsolation',
         'Invoke-LdoDefenderHuntingQuery',
+        'Invoke-LdoDefenderPivot',
         'Invoke-LdoFunctionAppZipDeploy',
         'Invoke-LdoGlabPipeline',
         'Invoke-LdoDetectionGate',

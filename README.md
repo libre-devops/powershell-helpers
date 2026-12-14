@@ -281,6 +281,18 @@ Endpoint / XDR (Graph Security API + Defender for Endpoint API), Defender Antivi
 Defender for Endpoint on Linux (`mdatp`).
 - Cloud: `Get-LdoDefenderSecureScore`, `Get-LdoDefenderRecommendation`, `Get-LdoDefenderPlan`, `Set-LdoDefenderPlan`
 - Endpoint/XDR: `Get-LdoDefenderAlert`, `Invoke-LdoDefenderHuntingQuery`, `Invoke-LdoDefenderDeviceIsolation`, `Invoke-LdoDefenderAvScan`
+- `Invoke-LdoDefenderPivot` says where an IP address, a file's hash or a user has been seen: one
+  advanced hunting query over every Defender XDR table with a column for it, answering with each
+  table and column, how many events, and the first and the last. It takes a list of indicators, up
+  to 1000 in a query, and names the tables and columns the tenant does not have, so "not seen" is
+  never said of somewhere that was not searched. The twin of `ldo xdr pivot`: both write the same
+  query and meet the same shared cases (`tests/shared/pivot.json`).
+
+  ```powershell
+  Invoke-LdoDefenderPivot -Kind ip -Indicator 203.0.113.7
+  Get-Content ./hashes.txt | Invoke-LdoDefenderPivot -Kind hash -Start (Get-Date).AddDays(-30)
+  Invoke-LdoDefenderPivot -Kind user -Indicator alice@contoso.example -ShowQuery   # the KQL, and nothing run
+  ```
 - Windows AV: `Get-LdoDefenderAvStatus`, `Start-LdoDefenderAvScan`, `Update-LdoDefenderAvSignature`, `Add-LdoDefenderAvExclusion`
 - Linux (mdatp): `Get-LdoMdatpHealth`, `Start-LdoMdatpScan`, `Update-LdoMdatpDefinition`, `Add-LdoMdatpExclusion`
 
