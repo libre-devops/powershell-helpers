@@ -1019,10 +1019,12 @@ function Get-LdoYamlKeyLine {
 # copy of the schema has them (tests/shared/detection-action-types.json): a query is checked
 # only when each of these it reads is on the lists given, as any other could write the value.
 $script:ActionTypeTables = @(
-    'BehaviorEntities', 'BehaviorInfo', 'CloudAppEvents', 'CloudAuditEvents', 'CloudProcessEvents',
-    'CloudStorageAggregatedEvents', 'DeviceEvents', 'DeviceFileEvents', 'DeviceImageLoadEvents',
-    'DeviceLogonEvents', 'DeviceNetworkEvents', 'DeviceProcessEvents', 'DeviceRegistryEvents',
-    'EmailPostDeliveryEvents', 'IdentityDirectoryEvents', 'IdentityLogonEvents', 'IdentityQueryEvents',
+    'BehaviorEntities', 'BehaviorInfo', 'CloudAppEvents', 'CloudAuditEvents', 'CloudDnsEvents',
+    'CloudPolicyEnforcementEvents', 'CloudProcessEvents', 'CloudStorageAggregatedEvents',
+    'DataSecurityBehaviors', 'DataSecurityEvents', 'DeviceEvents', 'DeviceFileEvents',
+    'DeviceImageLoadEvents', 'DeviceLogonEvents', 'DeviceNetworkEvents', 'DeviceProcessEvents',
+    'DeviceRegistryEvents', 'DisruptionAndResponseEvents', 'EmailPostDeliveryEvents',
+    'IdentityDirectoryEvents', 'IdentityEvents', 'IdentityLogonEvents', 'IdentityQueryEvents',
     'MessagePostDeliveryEvents', 'UrlClickEvents'
 )
 # How each comparison treats case: true where it is case sensitive.

@@ -15,6 +15,13 @@ All notable changes to LibreDevOpsHelpers are recorded here.
   from the providers API through `az rest`, and with `-SavePath` adds them to the aliases file the
   other two read, in the ldo CLI's shape.
 
+### Changed
+- `Test-LdoDetectionRule -ActionTypePath` knows six more tables have an `ActionType` column
+  (`CloudDnsEvents`, `CloudPolicyEnforcementEvents`, `DataSecurityBehaviors`,
+  `DataSecurityEvents`, `DisruptionAndResponseEvents` and `IdentityEvents`), as the ldo CLI does
+  now that its tables are the ones Microsoft's advanced hunting reference lists: a query that
+  reads one is checked only when the lists given name that table too.
+
 ## 3.4.1
 
 ### Fixed
