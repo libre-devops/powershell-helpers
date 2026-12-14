@@ -293,6 +293,21 @@ Defender for Endpoint on Linux (`mdatp`).
   Get-Content ./hashes.txt | Invoke-LdoDefenderPivot -Kind hash -Start (Get-Date).AddDays(-30)
   Invoke-LdoDefenderPivot -Kind user -Indicator alice@contoso.example -ShowQuery   # the KQL, and nothing run
   ```
+- `Set-LdoDefenderIncident` assigns, classifies, resolves, tags and comments on Defender XDR
+  incidents, and only says what it would change unless given `-Write`. An incident already as
+  asked is left alone, so the same command run twice changes nothing the second time; every
+  incident is read before any is changed; one run changes 20 at most unless `-MaxChanges` raises
+  it; and a comment is sent once and never tried again. It needs
+  `SecurityIncident.ReadWrite.All` and a role such as Security Operator. The twin of
+  `ldo xdr incidents` assign, status, classify, close, comment and tag: both plan the same
+  changes and meet the same shared cases (`tests/shared/incident-changes.json`).
+
+  ```powershell
+  Set-LdoDefenderIncident -Id 12345, 12346 -AssignToMe            # says what it would change
+  Set-LdoDefenderIncident -Id 12345, 12346 -AssignToMe -Write     # and now changes it
+  Set-LdoDefenderIncident -Id 12345 -Status Resolved -Classification FalsePositive -Determination NotMalicious -ResolvingComment 'A known scanner' -Write
+  Get-Content ./incidents.txt | Set-LdoDefenderIncident -AddTag reviewed -Comment 'Seen in the weekly review' -Write
+  ```
 - Windows AV: `Get-LdoDefenderAvStatus`, `Start-LdoDefenderAvScan`, `Update-LdoDefenderAvSignature`, `Add-LdoDefenderAvExclusion`
 - Linux (mdatp): `Get-LdoMdatpHealth`, `Start-LdoMdatpScan`, `Update-LdoMdatpDefinition`, `Add-LdoMdatpExclusion`
 

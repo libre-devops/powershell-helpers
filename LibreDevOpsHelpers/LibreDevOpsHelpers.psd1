@@ -295,6 +295,7 @@
         'Remove-LdoStorageCurrentIpRule',
         'Remove-LdoUvPackage',
         'Remove-LdoVenv',
+        'Set-LdoDefenderIncident',
         'Set-LdoDefenderPlan',
         'Set-LdoFunctionAppSetting',
         'Set-LdoGitLabCiOutput',

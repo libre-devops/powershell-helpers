@@ -1241,6 +1241,643 @@ function Invoke-LdoDefenderPivot {
 }
 
 # ---------------------------------------------------------------------------------------------
+# Incidents (Graph security API): changing them
+# ---------------------------------------------------------------------------------------------
+
+class LdoDefenderIncidentError : System.Exception {
+    # Something asked of an incident that cannot be done: a value that is not one, parts that do
+    # not go together, more incidents than one run changes. Reason says what is wrong and Hint
+    # what to do; the message holds both, as ldo prints them.
+    [string]$Reason
+    [string]$Hint
+
+    LdoDefenderIncidentError([string]$reason) : base($reason) {
+        $this.Reason = $reason
+        $this.Hint = ''
+    }
+
+    LdoDefenderIncidentError([string]$reason, [string]$hint) : base("$reason ($hint)") {
+        $this.Reason = $reason
+        $this.Hint = $hint
+    }
+}
+
+# The most incidents one run changes unless told: a slip in a list is caught before it is a
+# hundred incidents closed.
+$script:IncidentMaxChanges = 20
+# Graph's value for a classification, or a determination, that has not been set.
+$script:IncidentNotSet = 'unknown'
+# The statuses a person may give an incident. Graph has two more: redirected, which it gives an
+# incident merged into another, and awaitingAction, which only Defender Experts set.
+$script:IncidentStatuses = @('active', 'inProgress', 'resolved')
+# The determinations each classification takes, as the Defender portal offers them. The names
+# are Graph's, letter for letter, so they are looked up with their case.
+$script:IncidentDeterminations = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
+$script:IncidentDeterminations['truePositive'] = @('multiStagedAttack', 'maliciousUserActivity', 'compromisedAccount', 'malware', 'phishing', 'unwantedSoftware', 'other')
+$script:IncidentDeterminations['informationalExpectedActivity'] = @('securityTesting', 'lineOfBusinessApplication', 'confirmedActivity', 'other')
+$script:IncidentDeterminations['falsePositive'] = @('notMalicious', 'notEnoughDataToValidate', 'other')
+# What Set-LdoDefenderIncident's -Classification takes, and Graph's value for each.
+$script:IncidentClassifications = @{ TruePositive = 'truePositive'; InformationalExpectedActivity = 'informationalExpectedActivity'; FalsePositive = 'falsePositive'; NotSet = 'unknown' }
+# The order a PATCH's properties are written in.
+$script:IncidentSent = @('assignedTo', 'status', 'classification', 'determination', 'resolvingComment', 'customTags')
+# How Graph wants a comment named when one is added.
+$script:IncidentCommentType = 'microsoft.graph.security.alertComment'
+# A body is sent as UTF-8 whatever the version of PowerShell, so a comment keeps its letters.
+$script:IncidentContentType = 'application/json; charset=utf-8'
+$script:IncidentWriteHint = 'changing an incident needs SecurityIncident.ReadWrite.All on the Graph token, and a role that may manage incidents, such as Security Operator'
+
+function Get-LdoDefenderIncidentField {
+    # Internal: one property of an incident, or of a comment, as Graph gave it: from the object a
+    # reply is read into, or from a dictionary. Nothing when it is not there.
+    [OutputType([object])]
+    param($Record, [Parameter(Mandatory)][string]$Name)
+
+    if ($null -eq $Record) { return $null }
+    if ($Record -is [System.Collections.IDictionary]) {
+        if ($Record.Contains($Name)) { return , $Record[$Name] }
+        return $null
+    }
+    $property = $Record.PSObject.Properties[$Name]
+    if ($null -eq $property) { return $null }
+    return , $property.Value
+}
+
+function ConvertTo-LdoDefenderIncident {
+    # Internal: what changing an incident reads of it: who has it, where it stands, what it was,
+    # the tags people gave it (not Defender's own), why it was resolved, what its comments say
+    # and the incident it was merged into. Text that Graph leaves out is empty.
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)]$Record)
+
+    $read = @{}
+    foreach ($name in @('id', 'displayName', 'status', 'assignedTo', 'classification', 'determination', 'resolvingComment', 'redirectIncidentId')) {
+        $value = Get-LdoDefenderIncidentField -Record $Record -Name $name
+        $read[$name] = if ($null -eq $value) { '' } else { [string]$value }
+    }
+    $tags = [System.Collections.Generic.List[string]]::new()
+    $given = Get-LdoDefenderIncidentField -Record $Record -Name 'customTags'
+    if ($null -ne $given) { foreach ($tag in @($given)) { $tags.Add([string]$tag) } }
+    $said = [System.Collections.Generic.List[string]]::new()
+    $comments = Get-LdoDefenderIncidentField -Record $Record -Name 'comments'
+    if ($null -ne $comments) {
+        foreach ($comment in @($comments)) {
+            $text = Get-LdoDefenderIncidentField -Record $comment -Name 'comment'
+            $said.Add($(if ($null -eq $text) { '' } else { [string]$text }))
+        }
+    }
+    return [pscustomobject]@{
+        Id = $read['id']
+        Title = $read['displayName']
+        Status = $read['status']
+        AssignedTo = $read['assignedTo']
+        Classification = $read['classification']
+        Determination = $read['determination']
+        ResolvingComment = $read['resolvingComment']
+        RedirectedTo = $read['redirectIncidentId']
+        CustomTags = $tags.ToArray()
+        Comments = $said.ToArray()
+    }
+}
+
+function ConvertTo-LdoDefenderIncidentId {
+    # Internal: an incident's id, once it is one: it goes into the address. Written one way, so
+    # that 007 and 7 are the same incident.
+    [OutputType([string])]
+    param([AllowEmptyString()][string]$Id)
+
+    $text = $Id.Trim()
+    if ($text -cnotmatch '\A[0-9]+\z') {
+        throw [LdoDefenderIncidentError]::new("'$Id' is not an incident id (they are numbers)")
+    }
+    $number = $text.TrimStart('0')
+    if ($number.Length -eq 0) { return '0' }
+    return $number
+}
+
+function Get-LdoDefenderIncidentLine {
+    # Internal: Value trimmed, when it is one line of text.
+    [OutputType([string])]
+    param([AllowEmptyString()][string]$Value, [Parameter(Mandatory)][string]$What)
+
+    $text = $Value.Trim()
+    if ($text -cmatch '[\x00-\x1f\x7f]') { throw [LdoDefenderIncidentError]::new("$What is one line of text") }
+    return $text
+}
+
+function Get-LdoDefenderIncidentText {
+    # Internal: Value trimmed, when there is something in it.
+    [OutputType([string])]
+    param([AllowEmptyString()][string]$Value, [Parameter(Mandatory)][string]$What)
+
+    $text = $Value.Trim()
+    if ($text.Length -eq 0) { throw [LdoDefenderIncidentError]::new("$What cannot be empty") }
+    return $text
+}
+
+function Get-LdoDefenderIncidentTag {
+    # Internal: the tags, trimmed, once each in the order given. A tag is matched as it is
+    # written, capitals and all.
+    [OutputType([string[]])]
+    param([AllowEmptyCollection()][AllowEmptyString()][string[]]$Tag = @())
+
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $kept = [System.Collections.Generic.List[string]]::new()
+    foreach ($one in $Tag) {
+        $text = Get-LdoDefenderIncidentLine -Value $one -What 'a tag'
+        if ($text.Length -eq 0) { throw [LdoDefenderIncidentError]::new('a tag cannot be empty') }
+        if ($seen.Add($text)) { $kept.Add($text) }
+    }
+    return , $kept.ToArray()
+}
+
+function Assert-LdoDefenderIncidentClassification {
+    # Internal: a classification and its determination go together, as the portal offers them.
+    [OutputType([void])]
+    param($Classification, $Determination)
+
+    if ($null -eq $Classification) {
+        if ($null -ne $Determination) { throw [LdoDefenderIncidentError]::new('a determination needs its classification') }
+        return
+    }
+    if ($Classification -ceq $script:IncidentNotSet) {
+        if ($null -ne $Determination -and $Determination -cne $script:IncidentNotSet) {
+            throw [LdoDefenderIncidentError]::new('an incident with no classification has no determination')
+        }
+        return
+    }
+    if (-not $script:IncidentDeterminations.Contains([string]$Classification)) {
+        throw [LdoDefenderIncidentError]::new("unknown classification '$Classification'")
+    }
+    $allowed = @($script:IncidentDeterminations[[string]$Classification])
+    $hint = "it takes one of $($allowed -join ', ')"
+    if ($null -eq $Determination) { throw [LdoDefenderIncidentError]::new("$Classification needs its determination", $hint) }
+    if ($allowed -cnotcontains $Determination) {
+        throw [LdoDefenderIncidentError]::new("'$Determination' is not a determination of $Classification", $hint)
+    }
+}
+
+function Resolve-LdoDefenderIncidentAsk {
+    # Internal: what is asked of an incident, with its text trimmed, once it is something Graph
+    # would take. Asked holds, in Graph's values, assigned_to (empty for nobody), status,
+    # classification, determination, resolving_comment, add_tags, remove_tags and comment, each
+    # left out, or nothing, when it is not asked about. Throws for nothing asked, a value that is
+    # not one, or parts that do not go together. The ldo CLI checks the same, in the same order.
+    [OutputType([System.Collections.Specialized.OrderedDictionary])]
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$Asked)
+
+    $given = @{}
+    foreach ($name in @('assigned_to', 'status', 'classification', 'determination', 'resolving_comment', 'comment')) {
+        $given[$name] = if ($Asked.Contains($name)) { $Asked[$name] } else { $null }
+    }
+    $add = @(if ($Asked.Contains('add_tags') -and $null -ne $Asked['add_tags']) { $Asked['add_tags'] })
+    $remove = @(if ($Asked.Contains('remove_tags') -and $null -ne $Asked['remove_tags']) { $Asked['remove_tags'] })
+    $anything = @($given.Values | Where-Object { $null -ne $_ }).Count + $add.Count + $remove.Count
+    if ($anything -eq 0) { throw [LdoDefenderIncidentError]::new('nothing to change') }
+
+    $wanted = [ordered]@{
+        assigned_to = $null
+        status = $given['status']
+        classification = $given['classification']
+        determination = $given['determination']
+        resolving_comment = $null
+        add_tags = @()
+        remove_tags = @()
+        comment = $null
+    }
+    if ($null -ne $given['assigned_to']) { $wanted['assigned_to'] = Get-LdoDefenderIncidentLine -Value ([string]$given['assigned_to']) -What 'an owner' }
+    if ($null -ne $given['resolving_comment']) {
+        $wanted['resolving_comment'] = Get-LdoDefenderIncidentText -Value ([string]$given['resolving_comment']) -What 'the reason an incident was resolved'
+    }
+    $wanted['add_tags'] = Get-LdoDefenderIncidentTag -Tag ([string[]]$add)
+    $wanted['remove_tags'] = Get-LdoDefenderIncidentTag -Tag ([string[]]$remove)
+    if ($null -ne $given['comment']) { $wanted['comment'] = Get-LdoDefenderIncidentText -Value ([string]$given['comment']) -What 'a comment' }
+
+    if ($null -ne $wanted['status'] -and $script:IncidentStatuses -cnotcontains $wanted['status']) {
+        throw [LdoDefenderIncidentError]::new("an incident cannot be given the status '$($wanted['status'])'")
+    }
+    Assert-LdoDefenderIncidentClassification -Classification $wanted['classification'] -Determination $wanted['determination']
+    if ($null -ne $wanted['resolving_comment'] -and $wanted['status'] -cne 'resolved') {
+        throw [LdoDefenderIncidentError]::new('only an incident being resolved takes the reason it was resolved')
+    }
+    $both = @(foreach ($tag in $wanted['add_tags']) { if ($wanted['remove_tags'] -ccontains $tag) { $tag } })
+    if ($both.Count -gt 0) { throw [LdoDefenderIncidentError]::new("a tag cannot be both added and removed: $($both -join ', ')") }
+    return $wanted
+}
+
+function Test-LdoDefenderIncidentSame {
+    # Internal: whether a value of an incident is as asked already: both nothing, the same text
+    # letter for letter, or the same tags in the same order.
+    [OutputType([bool])]
+    param($Before, $After)
+
+    if ($null -eq $Before -or $null -eq $After) { return ($null -eq $Before -and $null -eq $After) }
+    if ($Before -is [array] -or $After -is [array]) {
+        $left = @($Before)
+        $right = @($After)
+        if ($left.Count -ne $right.Count) { return $false }
+        for ($i = 0; $i -lt $left.Count; $i++) {
+            if (-not [string]::Equals([string]$left[$i], [string]$right[$i], [System.StringComparison]::Ordinal)) { return $false }
+        }
+        return $true
+    }
+    return [string]::Equals([string]$Before, [string]$After, [System.StringComparison]::Ordinal)
+}
+
+function Get-LdoDefenderIncidentAskedValue {
+    # Internal: each thing asked about: its name, the property Graph calls it, and its value as
+    # the incident has it and as it was asked for. Something not asked about is not here.
+    [OutputType([object[]])]
+    param([Parameter(Mandatory)]$Found, [Parameter(Mandatory)][System.Collections.IDictionary]$Wanted)
+
+    $values = [System.Collections.Generic.List[object]]::new()
+    if ($null -ne $Wanted['assigned_to']) {
+        $owner = if ($Found.AssignedTo.Length -gt 0) { $Found.AssignedTo } else { $null }
+        $askedFor = if ($Wanted['assigned_to'].Length -gt 0) { $Wanted['assigned_to'] } else { $null }
+        # The same name, whatever the case of its letters, is the owner it has.
+        if ((ConvertTo-LdoDefenderPivotLower -Text "$owner") -ceq (ConvertTo-LdoDefenderPivotLower -Text "$askedFor")) { $askedFor = $owner }
+        $values.Add([pscustomobject]@{ Field = 'assigned_to'; Sent = 'assignedTo'; Before = $owner; After = $askedFor })
+    }
+    if ($null -ne $Wanted['status']) {
+        $values.Add([pscustomobject]@{ Field = 'status'; Sent = 'status'; Before = $Found.Status; After = $Wanted['status'] })
+    }
+    if ($null -ne $Wanted['classification']) {
+        $classified = if ($Found.Classification.Length -gt 0) { $Found.Classification } else { $script:IncidentNotSet }
+        $determined = if ($Found.Determination.Length -gt 0) { $Found.Determination } else { $script:IncidentNotSet }
+        $determination = if ($null -ne $Wanted['determination']) { $Wanted['determination'] } else { $script:IncidentNotSet }
+        $values.Add([pscustomobject]@{ Field = 'classification'; Sent = 'classification'; Before = $classified; After = $Wanted['classification'] })
+        $values.Add([pscustomobject]@{ Field = 'determination'; Sent = 'determination'; Before = $determined; After = $determination })
+    }
+    if ($null -ne $Wanted['resolving_comment']) {
+        $reason = $Found.ResolvingComment.Trim()
+        $before = if ($reason.Length -gt 0) { $reason } else { $null }
+        $values.Add([pscustomobject]@{ Field = 'resolving_comment'; Sent = 'resolvingComment'; Before = $before; After = $Wanted['resolving_comment'] })
+    }
+    if (@($Wanted['add_tags']).Count -gt 0 -or @($Wanted['remove_tags']).Count -gt 0) {
+        # Without those to remove, then those to add that are not there.
+        $kept = [System.Collections.Generic.List[string]]::new()
+        foreach ($tag in $Found.CustomTags) { if (@($Wanted['remove_tags']) -cnotcontains $tag) { $kept.Add($tag) } }
+        foreach ($tag in @($Wanted['add_tags'])) { if (-not $kept.Contains($tag)) { $kept.Add($tag) } }
+        $values.Add([pscustomobject]@{ Field = 'tags'; Sent = 'customTags'; Before = [string[]]$Found.CustomTags; After = $kept.ToArray() })
+    }
+    return , $values.ToArray()
+}
+
+function Get-LdoDefenderIncidentPlan {
+    # Internal: what Asked would change about an incident as it stands: the changes (each a field
+    # with its value before and after), the body of the one PATCH that makes them (empty when
+    # there is nothing to send), and a comment to add. Problem says why an incident cannot be
+    # changed at all (it was merged into another). Only the difference is here, so asking twice
+    # changes nothing the second time. What is asked is checked first, as the ldo CLI does.
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)]$Incident, [Parameter(Mandatory)][System.Collections.IDictionary]$Asked)
+
+    $wanted = Resolve-LdoDefenderIncidentAsk -Asked $Asked
+    $found = ConvertTo-LdoDefenderIncident -Record $Incident
+    $plan = [pscustomobject]@{ Id = $found.Id; Title = $found.Title; Changes = @(); Body = [ordered]@{}; Comment = $null; Problem = '' }
+    if ($found.Status -ceq 'redirected') {
+        $into = if ($found.RedirectedTo.Length -gt 0) { $found.RedirectedTo } else { 'another incident' }
+        $plan.Problem = "merged into $into"
+        return $plan
+    }
+    $changes = [System.Collections.Generic.List[object]]::new()
+    $send = @{}
+    foreach ($value in (Get-LdoDefenderIncidentAskedValue -Found $found -Wanted $wanted)) {
+        if (Test-LdoDefenderIncidentSame -Before $value.Before -After $value.After) { continue }
+        $changes.Add([pscustomobject]@{ Field = $value.Field; From = $value.Before; To = $value.After })
+        $send[$value.Sent] = $value.After
+    }
+    if ($send.ContainsKey('classification') -or $send.ContainsKey('determination')) {
+        # The two are one choice, so Graph is sent both whenever either changes.
+        $send['classification'] = $wanted['classification']
+        $send['determination'] = if ($null -ne $wanted['determination']) { $wanted['determination'] } else { $script:IncidentNotSet }
+    }
+    foreach ($name in $script:IncidentSent) { if ($send.ContainsKey($name)) { $plan.Body[$name] = $send[$name] } }
+    $comment = $wanted['comment']
+    if ($null -ne $comment) {
+        # Said already: a comment cannot be taken back, so a second run adds no second one.
+        $said = @(foreach ($one in $found.Comments) { $one.Trim() })
+        if ($said -ccontains $comment) { $comment = $null }
+    }
+    if ($null -ne $comment) { $changes.Add([pscustomobject]@{ Field = 'comment'; From = $null; To = $comment }) }
+    $plan.Changes = $changes.ToArray()
+    $plan.Comment = $comment
+    return $plan
+}
+
+function Get-LdoDefenderIncidentStatusCode {
+    # Internal: the HTTP status an error carries, or 0 when it carries none.
+    [OutputType([int])]
+    param($ErrorRecord)
+
+    $exception = $ErrorRecord.Exception
+    if ($null -eq $exception -or $null -eq $exception.PSObject.Properties['Response']) { return 0 }
+    $response = $exception.Response
+    if ($null -eq $response -or $null -eq $response.PSObject.Properties['StatusCode']) { return 0 }
+    try { return [int]$response.StatusCode } catch { return 0 }
+}
+
+function Get-LdoDefenderIncidentRecord {
+    # Internal: one incident as Graph returns it, without its alerts.
+    [OutputType([object])]
+    param([Parameter(Mandatory)][string]$Id, [Parameter(Mandatory)][string]$ApiVersion, [int]$MaxRetries = 5)
+
+    try {
+        return Invoke-LdoGraphRequest -Uri "https://graph.microsoft.com/$ApiVersion/security/incidents/$Id" -MaxRetries $MaxRetries
+    }
+    catch {
+        if ((Get-LdoDefenderIncidentStatusCode -ErrorRecord $_) -eq 404) { throw [LdoDefenderIncidentError]::new("no incident $Id") }
+        throw
+    }
+}
+
+function Get-LdoDefenderIncidentSignedInUser {
+    # Internal: the user principal name of whoever the token is for: who "me" is, for assigning
+    # an incident. Throws for a sign-in that is an app, which Graph has no /me for.
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string]$ApiVersion, [int]$MaxRetries = 5)
+
+    $name = $null
+    try {
+        $me = Invoke-LdoGraphRequest -Uri "https://graph.microsoft.com/$ApiVersion/me?`$select=userPrincipalName" -MaxRetries $MaxRetries
+        $name = Get-LdoDefenderIncidentField -Record $me -Name 'userPrincipalName'
+    }
+    catch {
+        if ((Get-LdoDefenderIncidentStatusCode -ErrorRecord $_) -notin @(400, 404)) { throw }
+    }
+    if ([string]::IsNullOrWhiteSpace("$name")) {
+        throw [LdoDefenderIncidentError]::new('this sign-in is an app, which is nobody to assign an incident to', 'name the owner with -AssignedTo')
+    }
+    return [string]$name
+}
+
+function Send-LdoDefenderIncidentPlan {
+    # Internal: make the changes a plan holds: one PATCH for what the incident is given, then its
+    # comment added. A comment sent twice is there twice, so it is sent once and never again on
+    # a failure; a second run adds it if it is not there by then.
+    [OutputType([void])]
+    param([Parameter(Mandatory)]$Plan, [Parameter(Mandatory)][string]$ApiVersion, [int]$MaxRetries = 5)
+
+    $uri = "https://graph.microsoft.com/$ApiVersion/security/incidents/$(ConvertTo-LdoDefenderIncidentId -Id $Plan.Id)"
+    if ($Plan.Body.Count -gt 0) {
+        Invoke-LdoGraphRequest -Method Patch -Uri $uri -Body $Plan.Body -ContentType $script:IncidentContentType -MaxRetries $MaxRetries | Out-Null
+    }
+    if ($null -ne $Plan.Comment) {
+        $body = [ordered]@{ '@odata.type' = $script:IncidentCommentType; comment = $Plan.Comment }
+        Invoke-LdoGraphRequest -Method Post -Uri "$uri/comments" -Body $body -ContentType $script:IncidentContentType -MaxRetries 1 | Out-Null
+    }
+}
+
+function Get-LdoDefenderIncidentAsk {
+    # Internal: what Set-LdoDefenderIncident was asked, in Graph's values, from the parameters it
+    # was given. Throws for parameters that do not go together.
+    [OutputType([System.Collections.Specialized.OrderedDictionary])]
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$Bound)
+
+    $owners = @(@('AssignedTo', 'AssignToMe', 'Unassign') | Where-Object { $Bound.ContainsKey($_) -and ($Bound[$_] -isnot [switch] -or $Bound[$_].IsPresent) })
+    if ($owners.Count -gt 1) { throw [LdoDefenderIncidentError]::new('give one of -AssignedTo, -AssignToMe or -Unassign') }
+    $asked = [ordered]@{}
+    if ($owners -contains 'AssignedTo') {
+        if ([string]::IsNullOrWhiteSpace($Bound['AssignedTo'])) { throw [LdoDefenderIncidentError]::new('name the owner, or use -Unassign') }
+        $asked['assigned_to'] = [string]$Bound['AssignedTo']
+    }
+    if ($owners -contains 'Unassign') { $asked['assigned_to'] = '' }
+    if ($Bound.ContainsKey('Status')) {
+        $asked['status'] = @($script:IncidentStatuses | Where-Object { $_ -eq $Bound['Status'] })[0]
+    }
+    if ($Bound.ContainsKey('Classification')) { $asked['classification'] = $script:IncidentClassifications[[string]$Bound['Classification']] }
+    if ($Bound.ContainsKey('Determination')) {
+        $known = @($script:IncidentDeterminations.Values | ForEach-Object { $_ })
+        $asked['determination'] = @($known | Where-Object { $_ -eq $Bound['Determination'] })[0]
+    }
+    if ($asked.Contains('status') -and $asked['status'] -ceq 'resolved') {
+        if (-not $asked.Contains('classification') -or $asked['classification'] -ceq $script:IncidentNotSet) {
+            throw [LdoDefenderIncidentError]::new('resolving an incident records what it was', 'give -Classification and its -Determination')
+        }
+    }
+    if ($Bound.ContainsKey('ResolvingComment')) { $asked['resolving_comment'] = [string]$Bound['ResolvingComment'] }
+    if ($Bound.ContainsKey('AddTag')) { $asked['add_tags'] = @($Bound['AddTag']) }
+    if ($Bound.ContainsKey('RemoveTag')) { $asked['remove_tags'] = @($Bound['RemoveTag']) }
+    if ($Bound.ContainsKey('Comment')) { $asked['comment'] = [string]$Bound['Comment'] }
+    return $asked
+}
+
+function Write-LdoDefenderIncidentSummary {
+    # Internal: say how many incidents changed, or would, and what stands in the way.
+    [OutputType([void])]
+    param([AllowEmptyCollection()][object[]]$Outcome = @(), [Parameter(Mandatory)][int]$MaxChanges, [switch]$Write)
+
+    $count = @{ 'to change' = 0; 'changed' = 0; 'as asked already' = 0 }
+    foreach ($one in $Outcome) {
+        if ($count.ContainsKey($one.Result)) { $count[$one.Result]++ }
+        if ($one.Result -clike 'merged into *') { Write-LdoLog -Level WARN -Message "Incident $($one.Id) was $($one.Result): left alone." }
+    }
+    if ($Write) {
+        Write-LdoLog -Level INFO -Message "Changed $($count['changed']) incident(s); $($count['as asked already']) as asked already."
+        return
+    }
+    Write-LdoLog -Level INFO -Message "$($count['to change']) incident(s) to change, $($count['as asked already']) as asked already (-Write makes the changes)."
+    if ($count['to change'] -gt $MaxChanges) {
+        Write-LdoLog -Level WARN -Message "That is more than one run changes ($MaxChanges): -Write would change none without a higher -MaxChanges."
+    }
+}
+
+function Set-LdoDefenderIncident {
+    <#
+    .SYNOPSIS
+        Assigns, classifies, resolves, tags or comments on Microsoft Defender XDR incidents, and
+        only says what it would change unless given -Write.
+
+    .DESCRIPTION
+        Reads each incident through the Graph security API and works out what would change about
+        it: who has it, where it stands, what it was (a classification and its determination),
+        the tags people gave it, and a comment to add. Without -Write nothing is changed: each
+        incident is returned with the changes it would get. With -Write the changes are made,
+        one PATCH for an incident and then its comment.
+
+        An incident already as asked is left alone and nothing is sent for it, so running the
+        same command twice changes nothing the second time; a comment saying exactly what one on
+        the incident says is not added again. Every incident is read before any is changed, so
+        one that cannot be found stops the run with nothing changed. One run changes 20
+        incidents at most: with more to change, -Write changes none until -MaxChanges is raised.
+        A change that fails stops the run: the incidents are still returned, saying which were
+        changed, which failed and which were not attempted, and the error is written. An
+        incident merged into another is left alone and named in a warning.
+
+        A classification and its determination go together, as the Defender portal offers them.
+        TruePositive takes MultiStagedAttack, MaliciousUserActivity, CompromisedAccount, Malware,
+        Phishing, UnwantedSoftware or Other. InformationalExpectedActivity takes SecurityTesting,
+        LineOfBusinessApplication, ConfirmedActivity or Other. FalsePositive takes NotMalicious,
+        NotEnoughDataToValidate or Other. NotSet takes a classification away, and takes no
+        determination. -Status Resolved needs a classification, so a resolved incident always
+        says what it was.
+
+        Needs an Az context whose Graph token carries SecurityIncident.ReadWrite.All, and a role
+        that may manage incidents, such as Security Operator. The twin of the ldo CLI's
+        'ldo xdr incidents' assign, status, classify, close, comment and tag, planning the same
+        changes.
+
+    .PARAMETER Id
+        The incidents' numbers. Accepts pipeline input, and objects with an Id. An incident
+        named twice is changed once.
+
+    .PARAMETER AssignedTo
+        The owner to give them, by user principal name. One already theirs, whatever the case of
+        its letters, is left alone.
+
+    .PARAMETER AssignToMe
+        Assign them to whoever is signed in.
+
+    .PARAMETER Unassign
+        Take their owner away.
+
+    .PARAMETER Status
+        Where they stand: Active, InProgress or Resolved. Active and InProgress reopen a resolved
+        incident.
+
+    .PARAMETER Classification
+        What they were: TruePositive, InformationalExpectedActivity, FalsePositive or NotSet.
+
+    .PARAMETER Determination
+        What sort of thing they were: one of the classification's own.
+
+    .PARAMETER ResolvingComment
+        Why they are resolved: the note the portal shows beside the resolution. Only with
+        -Status Resolved.
+
+    .PARAMETER Comment
+        A comment to add to each. A comment cannot be taken back.
+
+    .PARAMETER AddTag
+        Tags to give them. A tag is matched as it is written, capitals and all.
+
+    .PARAMETER RemoveTag
+        Tags to take away, among those people gave: Defender's own are not changed. Graph takes
+        an incident's tags as a whole list, so a tag someone else adds between this reading them
+        and writing them is lost.
+
+    .PARAMETER MaxChanges
+        The most incidents one run changes. Defaults to 20. With more to change, -Write changes
+        none.
+
+    .PARAMETER Write
+        Make the changes, rather than only say which.
+
+    .PARAMETER ApiVersion
+        Graph API version. Defaults to v1.0.
+
+    .PARAMETER MaxRetries
+        Maximum attempts per call. Defaults to 5. A comment is sent once whatever this is.
+
+    .EXAMPLE
+        Set-LdoDefenderIncident -Id 12345, 12346 -AssignToMe
+
+        Says what assigning both incidents to you would change, and changes nothing.
+
+    .EXAMPLE
+        Set-LdoDefenderIncident -Id 12345 -Status Resolved -Classification FalsePositive -Determination NotMalicious -ResolvingComment 'A known scanner' -Write
+
+    .EXAMPLE
+        Get-Content ./incidents.txt | Set-LdoDefenderIncident -AddTag reviewed -Comment 'Seen in the weekly review' -Write
+
+    .OUTPUTS
+        System.Management.Automation.PSCustomObject: one for each incident, with Id, Title,
+        Result (to change, changed, as asked already, failed, not attempted, or merged into
+        another incident) and Changes, each a Field with its value From and To.
+    #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '',
+        Justification = 'What to change is read from $PSBoundParameters, so that a parameter left out is told from one given as empty.')]
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory, Position = 0, ValueFromPipeline, ValueFromPipelineByPropertyName)][string[]]$Id,
+        [string]$AssignedTo,
+        [switch]$AssignToMe,
+        [switch]$Unassign,
+        [ValidateSet('Active', 'InProgress', 'Resolved')][string]$Status,
+        [ValidateSet('TruePositive', 'InformationalExpectedActivity', 'FalsePositive', 'NotSet')][string]$Classification,
+        [ValidateSet('MultiStagedAttack', 'MaliciousUserActivity', 'CompromisedAccount', 'Malware', 'Phishing', 'UnwantedSoftware',
+            'SecurityTesting', 'LineOfBusinessApplication', 'ConfirmedActivity', 'NotMalicious', 'NotEnoughDataToValidate', 'Other')]
+        [string]$Determination,
+        [string]$ResolvingComment,
+        [string]$Comment,
+        [string[]]$AddTag,
+        [string[]]$RemoveTag,
+        [ValidateRange(1, 100000)][int]$MaxChanges = $script:IncidentMaxChanges,
+        [switch]$Write,
+        [ValidateSet('v1.0', 'beta')][string]$ApiVersion = 'v1.0',
+        [ValidateRange(1, 100)][int]$MaxRetries = 5
+    )
+
+    begin {
+        $given = [System.Collections.Generic.List[string]]::new()
+    }
+    process {
+        foreach ($one in $Id) { $given.Add($one) }
+    }
+    end {
+        $outcomes = [System.Collections.Generic.List[object]]::new()
+        $stopped = $null
+        try {
+            $asked = Get-LdoDefenderIncidentAsk -Bound $PSBoundParameters
+            # Each id written one way, so an incident named twice (7 and 007) is changed once.
+            $numbers = [System.Collections.Generic.List[string]]::new()
+            foreach ($one in $given) {
+                $number = ConvertTo-LdoDefenderIncidentId -Id $one
+                if (-not $numbers.Contains($number)) { $numbers.Add($number) }
+            }
+            if ($AssignToMe) { $asked['assigned_to'] = Get-LdoDefenderIncidentSignedInUser -ApiVersion $ApiVersion -MaxRetries $MaxRetries }
+            # What is asked is checked before anything is read, and every incident is read before
+            # any is changed.
+            Resolve-LdoDefenderIncidentAsk -Asked $asked | Out-Null
+            $plans = [System.Collections.Generic.List[object]]::new()
+            foreach ($number in $numbers) {
+                $record = Get-LdoDefenderIncidentRecord -Id $number -ApiVersion $ApiVersion -MaxRetries $MaxRetries
+                $plans.Add((Get-LdoDefenderIncidentPlan -Incident $record -Asked $asked))
+            }
+            $toChange = @($plans | Where-Object { @($_.Changes).Count -gt 0 }).Count
+            if ($Write -and $toChange -gt $MaxChanges) {
+                throw [LdoDefenderIncidentError]::new(
+                    "$toChange incidents would change, and the most in one run is $MaxChanges",
+                    'run it without writing to see them, then raise the limit')
+            }
+
+            foreach ($plan in $plans) {
+                $result = 'to change'
+                if (@($plan.Changes).Count -eq 0) {
+                    $result = if ($plan.Problem.Length -gt 0) { $plan.Problem } else { 'as asked already' }
+                }
+                elseif ($Write -and $null -ne $stopped) {
+                    # After a failure the rest are not attempted.
+                    $result = 'not attempted'
+                }
+                elseif ($Write) {
+                    try {
+                        Send-LdoDefenderIncidentPlan -Plan $plan -ApiVersion $ApiVersion -MaxRetries $MaxRetries
+                        $result = 'changed'
+                    }
+                    catch {
+                        $stopped = $_
+                        $result = 'failed'
+                    }
+                }
+                $outcomes.Add([pscustomobject]@{ Id = $plan.Id; Title = $plan.Title; Result = $result; Changes = $plan.Changes })
+            }
+        }
+        catch {
+            # Under -ErrorAction SilentlyContinue a bare throw is passed over and the function
+            # carries on, past the check that refused. This always stops it.
+            $PSCmdlet.ThrowTerminatingError($_)
+        }
+        Write-LdoDefenderIncidentSummary -Outcome $outcomes.ToArray() -MaxChanges $MaxChanges -Write:$Write
+        $outcomes.ToArray()
+        if ($null -ne $stopped) {
+            if ((Get-LdoDefenderIncidentStatusCode -ErrorRecord $stopped) -in @(401, 403)) { Write-LdoLog -Level ERROR -Message $script:IncidentWriteHint }
+            $PSCmdlet.WriteError($stopped)
+        }
+    }
+}
+
+# ---------------------------------------------------------------------------------------------
 # Defender Antivirus (Windows, built-in Defender module)
 # ---------------------------------------------------------------------------------------------
 
@@ -1501,6 +2138,7 @@ Export-ModuleMember -Function `
     Get-LdoDefenderAlert, `
     Invoke-LdoDefenderHuntingQuery, `
     Invoke-LdoDefenderPivot, `
+    Set-LdoDefenderIncident, `
     Invoke-LdoDefenderDeviceIsolation, `
     Invoke-LdoDefenderAvScan, `
     Get-LdoDefenderAvStatus, `

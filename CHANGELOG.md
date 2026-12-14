@@ -16,6 +16,19 @@ All notable changes to LibreDevOpsHelpers are recorded here.
   and runs nothing, and `-Detailed` returns what was searched beside the sightings. It meets the
   shared cases the ldo CLI meets (`tests/shared/pivot.json`), and holds the same tables and
   columns (`pivot-tables.json`, beside the module).
+- `Set-LdoDefenderIncident`, the twin of `ldo xdr incidents` assign, status, classify, close,
+  comment and tag: triage of Defender XDR incidents through the Graph security API. It reads each
+  incident and returns what it would change about it (`-AssignedTo`, `-AssignToMe` or `-Unassign`;
+  `-Status`; `-Classification` with its `-Determination`, as the portal pairs them;
+  `-ResolvingComment`; `-AddTag` and `-RemoveTag`; `-Comment`), and changes nothing unless given
+  `-Write`. An incident already as asked is left alone, so the same command run twice changes
+  nothing the second time, and a comment already on an incident is not added again. Every
+  incident is read before any is changed, one run changes 20 at most unless `-MaxChanges` raises
+  it, a change that fails stops the run and the incidents returned say how far it got, and an
+  incident merged into another is left alone. A comment is sent once and never tried again, and a
+  check that refuses stops the function even under `-ErrorAction SilentlyContinue`. It needs
+  `SecurityIncident.ReadWrite.All` and a role such as Security Operator, and meets the shared
+  cases the ldo CLI meets (`tests/shared/incident-changes.json`).
 
 ## 3.5.0
 

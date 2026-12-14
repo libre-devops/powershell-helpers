@@ -7,18 +7,103 @@ BeforeDiscovery {
     $script:pivotReading = @(foreach ($case in $pivot.cases) { if (-not $case.Contains('tables')) { @{ Name = $case.name; Case = $case } } })
     $script:pivotPlanning = @(foreach ($case in $pivot.cases) { if ($case.Contains('tables') -and -not $case.Contains('rows')) { @{ Name = $case.name; Case = $case } } })
     $script:pivotReplies = @(foreach ($case in $pivot.cases) { if ($case.Contains('rows')) { @{ Name = $case.name; Case = $case } } })
+
+    # The shared cases (tests/shared/incident-changes.json, copied from ldo-cli): ldo xdr incidents
+    # plans the same changes to an incident, and a run of several goes the same way.
+    $incidents = ConvertFrom-LdoJson -Path (Join-Path $PSScriptRoot 'shared' 'incident-changes.json')
+    $script:incidentCases = @(foreach ($case in $incidents.cases) { @{ Name = $case.name; Case = $case } })
+    $script:incidentRuns = @(foreach ($run in $incidents.runs) { @{ Name = $run.name; Run = $run } })
 }
 
 BeforeAll {
     $manifest = Join-Path $PSScriptRoot '..' 'LibreDevOpsHelpers' 'LibreDevOpsHelpers.psd1'
     Import-Module $manifest -Force
+
+    # Runs Set-LdoDefenderIncident against incidents held here in place of Graph: each a
+    # dictionary as Graph returns it, read by its id, changed by a PATCH and commented on by a
+    # POST. Refuse names the incidents whose changes are refused, and Me who is signed in (empty
+    # for an app). Gives what the function returned, the errors it wrote, the error that refused
+    # it, every request, the changes sent (with each body as JSON) and what was logged.
+    function Invoke-IncidentRun {
+        param([object[]]$Record, [hashtable]$Parameter, [string[]]$Refuse = @(), [string]$Me = 'ana@example.com', [object[]]$Piped)
+
+        InModuleScope LibreDevOpsHelpers.Defender -Parameters @{ records = $Record; parameters = $Parameter; refuse = $Refuse; me = $Me; piped = $Piped } {
+            param($records, $parameters, $refuse, $me, $piped)
+
+            $script:IncidentQueue = [pscustomobject]@{
+                Records = @{}
+                Refuse = $refuse
+                Me = $me
+                Requests = [System.Collections.Generic.List[object]]::new()
+                Sent = [System.Collections.Generic.List[object]]::new()
+                Logged = [System.Collections.Generic.List[string]]::new()
+            }
+            foreach ($record in $records) { $script:IncidentQueue.Records[[string]$record['id']] = $record }
+
+            Mock Write-LdoLog { $script:IncidentQueue.Logged.Add("$Level $Message") }
+            Mock Invoke-LdoGraphRequest {
+                $queue = $script:IncidentQueue
+                $verb = "$Method".ToUpperInvariant()
+                if ($verb.Length -eq 0) { $verb = 'GET' }
+                $queue.Requests.Add([pscustomobject]@{ Method = $verb; Uri = $Uri; ContentType = $ContentType; MaxRetries = $MaxRetries })
+                $fail = {
+                    param($status)
+                    $exception = [System.Exception]::new("HTTP $status")
+                    $exception | Add-Member -NotePropertyName Response -NotePropertyValue ([pscustomobject]@{ StatusCode = $status })
+                    throw $exception
+                }
+                if ($Uri -clike '*/me?*') {
+                    if ($queue.Me.Length -eq 0) { & $fail 400 }
+                    return [pscustomobject]@{ userPrincipalName = $queue.Me }
+                }
+                if ($Uri -cnotmatch '/security/incidents/([0-9]+)(/comments)?\z') { throw "unexpected request $verb $Uri" }
+                $number = $Matches[1]
+                $commenting = $Matches.ContainsKey(2)
+                if (-not $queue.Records.ContainsKey($number)) { & $fail 404 }
+                $record = $queue.Records[$number]
+                if ($verb -ceq 'GET') { return (ConvertTo-Json -InputObject $record -Depth 8 | ConvertFrom-Json) }
+                $queue.Sent.Add([pscustomobject]@{ Method = $verb; Id = $number; Body = $Body; Json = (ConvertTo-Json -InputObject $Body -Depth 8 -Compress) })
+                if ($queue.Refuse -ccontains $number) { & $fail 403 }
+                if ($verb -ceq 'PATCH' -and -not $commenting) {
+                    foreach ($key in $Body.Keys) { $record[$key] = $Body[$key] }
+                    return
+                }
+                if ($verb -ceq 'POST' -and $commenting) {
+                    $said = @(if ($record.Contains('comments')) { $record['comments'] })
+                    $record['comments'] = @($said + @([ordered]@{ comment = $Body['comment'] }))
+                    return
+                }
+                throw "unexpected request $verb $Uri"
+            }
+
+            # Everything the function wrote: what it returned, and the errors on its error stream.
+            $wrote = @()
+            $refused = $null
+            try {
+                if ($null -ne $piped) { $wrote = @($piped | Set-LdoDefenderIncident @parameters -ErrorAction Continue 2>&1) }
+                else { $wrote = @(Set-LdoDefenderIncident @parameters -ErrorAction Continue 2>&1) }
+            }
+            catch {
+                if ($_.Exception.GetType().Name -cne 'LdoDefenderIncidentError') { throw }
+                $refused = $_.Exception
+            }
+            [pscustomobject]@{
+                Results = @($wrote | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] })
+                Problems = @($wrote | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] })
+                Refused = $refused
+                Requests = $script:IncidentQueue.Requests.ToArray()
+                Sent = $script:IncidentQueue.Sent.ToArray()
+                Logged = $script:IncidentQueue.Logged.ToArray()
+            }
+        }
+    }
 }
 
 Describe 'Defender module surface' {
     It 'exports the expected commands' -ForEach @(
         'Get-LdoDefenderSecureScore', 'Get-LdoDefenderRecommendation', 'Get-LdoDefenderPlan',
         'Set-LdoDefenderPlan', 'Get-LdoDefenderAlert', 'Invoke-LdoDefenderHuntingQuery',
-        'Invoke-LdoDefenderPivot', 'Invoke-LdoDefenderDeviceIsolation', 'Invoke-LdoDefenderAvScan',
+        'Invoke-LdoDefenderPivot', 'Set-LdoDefenderIncident', 'Invoke-LdoDefenderDeviceIsolation', 'Invoke-LdoDefenderAvScan',
         'Get-LdoDefenderAvStatus', 'Start-LdoDefenderAvScan', 'Update-LdoDefenderAvSignature',
         'Add-LdoDefenderAvExclusion', 'Get-LdoMdatpHealth', 'Start-LdoMdatpScan',
         'Update-LdoMdatpDefinition', 'Add-LdoMdatpExclusion'
@@ -27,7 +112,8 @@ Describe 'Defender module surface' {
     }
 
     It 'does not export internal helpers' -ForEach @(
-        'Assert-LdoWindowsDefender', 'Invoke-LdoMdatpCommand', 'Get-LdoDefenderPivotPlan', 'Read-LdoDefenderPivotResult'
+        'Assert-LdoWindowsDefender', 'Invoke-LdoMdatpCommand', 'Get-LdoDefenderPivotPlan', 'Read-LdoDefenderPivotResult',
+        'Get-LdoDefenderIncidentPlan', 'Send-LdoDefenderIncidentPlan', 'Resolve-LdoDefenderIncidentAsk'
     ) {
         Get-Command $_ -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
     }
@@ -376,6 +462,327 @@ Describe 'Invoke-LdoDefenderPivot' {
             { Invoke-LdoDefenderPivot -Kind ip -Indicator '' } | Should -Throw 'no indicators given'
             { Invoke-LdoDefenderPivot -Kind url -Indicator 'https://contoso.example' } | Should -Throw
             Should -Invoke Invoke-LdoDefenderHuntingQuery -Times 0 -Exactly
+        }
+    }
+}
+
+Describe 'Set-LdoDefenderIncident: the shared cases' {
+
+    BeforeAll {
+        $script:incidentShared = ConvertFrom-LdoJson -Path (Join-Path $PSScriptRoot 'shared' 'incident-changes.json')
+
+        # An incident as Graph returns it: the shared cases' base, with what differs.
+        function New-IncidentRecord {
+            param($Differs)
+            $record = [ordered]@{}
+            foreach ($key in $script:incidentShared['base'].Keys) { $record[$key] = $script:incidentShared['base'][$key] }
+            foreach ($key in $Differs.Keys) { $record[$key] = $Differs[$key] }
+            $record
+        }
+
+        # What a case or a run expects, without what it was given, as JSON.
+        function ConvertTo-IncidentExpected {
+            param($Case, [string[]]$Given)
+            $expected = [ordered]@{}
+            foreach ($key in $Case.Keys) { if ($Given -cnotcontains $key) { $expected[$key] = $Case[$key] } }
+            ConvertTo-Json -InputObject $expected -Depth 8 -Compress
+        }
+
+        # A plan, or the error that refused it, in the shape and the words the shared cases hold.
+        function Get-IncidentPlanned {
+            param($Record, $Asked)
+            $made = InModuleScope LibreDevOpsHelpers.Defender -Parameters @{ record = $Record; asked = $Asked } {
+                param($record, $asked)
+                try { Get-LdoDefenderIncidentPlan -Incident $record -Asked $asked }
+                catch {
+                    if ($_.Exception.GetType().Name -cne 'LdoDefenderIncidentError') { throw }
+                    $_.Exception
+                }
+            }
+            $shown = if ($made -is [System.Exception]) {
+                [ordered]@{ error = $made.Reason; hint = $(if ($made.Hint.Length -gt 0) { $made.Hint } else { $null }) }
+            }
+            else {
+                [ordered]@{
+                    changes = @($made.Changes | ForEach-Object { [ordered]@{ field = $_.Field; from = $_.From; to = $_.To } })
+                    body = $made.Body
+                    comment = $made.Comment
+                    problem = $made.Problem
+                }
+            }
+            ConvertTo-Json -InputObject $shown -Depth 8 -Compress
+        }
+
+        # The parameters that ask Set-LdoDefenderIncident what a shared run asks.
+        function Get-IncidentParameter {
+            param($Run)
+            $asked = $Run['asked']
+            $parameters = @{ Id = @(foreach ($incident in $Run['incidents']) { $incident['id'] }); Write = [bool]$Run['write'] }
+            if ($Run.Contains('limit')) { $parameters['MaxChanges'] = $Run['limit'] }
+            if ($asked.Contains('assigned_to')) {
+                if ($asked['assigned_to'] -eq '') { $parameters['Unassign'] = $true } else { $parameters['AssignedTo'] = $asked['assigned_to'] }
+            }
+            foreach ($pair in @(@('status', 'Status'), @('determination', 'Determination'), @('resolving_comment', 'ResolvingComment'),
+                    @('comment', 'Comment'), @('add_tags', 'AddTag'), @('remove_tags', 'RemoveTag'))) {
+                if ($asked.Contains($pair[0])) { $parameters[$pair[1]] = $asked[$pair[0]] }
+            }
+            if ($asked.Contains('classification')) {
+                $parameters['Classification'] = if ($asked['classification'] -ceq 'unknown') { 'NotSet' } else { $asked['classification'] }
+            }
+            $parameters
+        }
+    }
+
+    It 'plans the changes ldo plans in <Name>' -ForEach $incidentCases {
+        $record = New-IncidentRecord -Differs $Case['incident']
+        Get-IncidentPlanned -Record $record -Asked $Case['asked'] | Should -BeExactly (ConvertTo-IncidentExpected -Case $Case -Given 'name', 'incident', 'asked')
+    }
+
+    It 'plans the same from the object Graph''s reply is read into in <Name>' -ForEach $incidentCases {
+        $record = ConvertTo-Json -InputObject (New-IncidentRecord -Differs $Case['incident']) -Depth 8 | ConvertFrom-Json
+        $record | Should -BeOfType [pscustomobject]
+        Get-IncidentPlanned -Record $record -Asked $Case['asked'] | Should -BeExactly (ConvertTo-IncidentExpected -Case $Case -Given 'name', 'incident', 'asked')
+    }
+
+    It 'goes as ldo goes in <Name>' -ForEach $incidentRuns {
+        $records = @(foreach ($differs in $Run['incidents']) { New-IncidentRecord -Differs $differs })
+        $refuse = @(if ($Run.Contains('refuse')) { $Run['refuse'] })
+        $went = Invoke-IncidentRun -Record $records -Parameter (Get-IncidentParameter -Run $Run) -Refuse $refuse
+        $sent = @(foreach ($request in $went.Sent) { [ordered]@{ method = $request.Method; id = $request.Id; body = $request.Body } })
+        $shown = if ($null -ne $went.Refused) {
+            [ordered]@{ error = $went.Refused.Reason; hint = $went.Refused.Hint; sent = $sent }
+        }
+        else {
+            [ordered]@{
+                results = @($went.Results | ForEach-Object { [ordered]@{ id = $_.Id; result = $_.Result } })
+                sent = $sent
+                stopped = (@($went.Problems).Count -gt 0)
+            }
+        }
+        (ConvertTo-Json -InputObject $shown -Depth 8 -Compress) |
+            Should -BeExactly (ConvertTo-IncidentExpected -Case $Run -Given 'name', 'incidents', 'asked', 'write', 'limit', 'refuse')
+    }
+
+    It 'holds the limit, the statuses and the determinations ldo holds' {
+        InModuleScope LibreDevOpsHelpers.Defender -Parameters @{ shared = $script:incidentShared } {
+            param($shared)
+            $script:IncidentMaxChanges | Should -Be $shared['limit']
+            (ConvertTo-Json -InputObject $script:IncidentStatuses -Compress) | Should -BeExactly (ConvertTo-Json -InputObject @($shared['statuses']) -Compress)
+            (ConvertTo-Json -InputObject $script:IncidentDeterminations -Compress) | Should -BeExactly (ConvertTo-Json -InputObject $shared['determinations'] -Compress)
+        }
+    }
+
+    It 'takes every status, classification and determination of the shared cases as a parameter' {
+        InModuleScope LibreDevOpsHelpers.Defender -Parameters @{ shared = $script:incidentShared } {
+            param($shared)
+            $taken = { param($name) @((Get-Command Set-LdoDefenderIncident).Parameters[$name].Attributes.Where({ $_ -is [System.Management.Automation.ValidateSetAttribute] })[0].ValidValues) }
+            @(& $taken 'Status' | Sort-Object) | Should -Be @($shared['statuses'] | Sort-Object)
+            @(& $taken 'Classification' | Sort-Object) | Should -Be @(@($shared['determinations'].Keys) + 'NotSet' | Sort-Object)
+            $determinations = @($shared['determinations'].Values | ForEach-Object { $_ } | Sort-Object -Unique)
+            @(& $taken 'Determination' | Sort-Object) | Should -Be $determinations
+            # Each is given to Graph in Graph's own letters.
+            foreach ($classification in $shared['determinations'].Keys) {
+                foreach ($determination in $shared['determinations'][$classification]) {
+                    $asked = Get-LdoDefenderIncidentAsk -Bound @{ Classification = $classification.ToUpperInvariant(); Determination = $determination.ToUpperInvariant() }
+                    $asked['classification'] | Should -BeExactly $classification
+                    $asked['determination'] | Should -BeExactly $determination
+                }
+            }
+            (Get-LdoDefenderIncidentAsk -Bound @{ Classification = 'notset' })['classification'] | Should -BeExactly 'unknown'
+            foreach ($status in $shared['statuses']) {
+                $classified = if ($status -ceq 'resolved') { @{ Classification = 'FalsePositive'; Determination = 'Other' } } else { @{} }
+                (Get-LdoDefenderIncidentAsk -Bound (@{ Status = $status.ToUpperInvariant() } + $classified))['status'] | Should -BeExactly $status
+            }
+        }
+    }
+}
+
+Describe 'Set-LdoDefenderIncident' {
+
+    It 'only says what it would change unless given -Write' {
+        $record = [ordered]@{ id = '7'; displayName = 'Incident 7'; status = 'active'; assignedTo = $null; customTags = @('old') }
+        $went = Invoke-IncidentRun -Record $record -Parameter @{ Id = '7'; AssignedTo = 'ana@example.com'; AddTag = 'vip'; RemoveTag = 'old'; Comment = 'mine' }
+        $went.Sent.Count | Should -Be 0
+        @($went.Requests | ForEach-Object { $_.Method }) | Should -Be @('GET')
+        $went.Results.Count | Should -Be 1
+        $went.Results[0].Id | Should -BeExactly '7'
+        $went.Results[0].Title | Should -BeExactly 'Incident 7'
+        $went.Results[0].Result | Should -BeExactly 'to change'
+        @($went.Results[0].Changes | ForEach-Object { $_.Field }) | Should -Be @('assigned_to', 'tags', 'comment')
+        $went.Results[0].Changes[0].From | Should -BeNullOrEmpty
+        $went.Results[0].Changes[0].To | Should -BeExactly 'ana@example.com'
+        $went.Results[0].Changes[1].From | Should -Be @('old')
+        $went.Results[0].Changes[1].To | Should -Be @('vip')
+        $went.Logged | Should -Contain 'INFO 1 incident(s) to change, 0 as asked already (-Write makes the changes).'
+    }
+
+    It 'changes them with -Write, and a second run changes nothing' {
+        $record = [ordered]@{ id = '7'; displayName = 'Incident 7'; status = 'active'; assignedTo = $null; customTags = @('old') }
+        $parameters = @{ Id = '7'; AssignedTo = 'ana@example.com'; AddTag = 'vip'; RemoveTag = 'old'; Comment = 'mine'; Write = $true }
+        $went = Invoke-IncidentRun -Record $record -Parameter $parameters
+        $went.Results[0].Result | Should -BeExactly 'changed'
+        @($went.Sent | ForEach-Object { "$($_.Method) $($_.Id)" }) | Should -Be @('PATCH 7', 'POST 7')
+        $went.Sent[0].Json | Should -BeExactly '{"assignedTo":"ana@example.com","customTags":["vip"]}'
+        $went.Sent[1].Json | Should -BeExactly '{"@odata.type":"microsoft.graph.security.alertComment","comment":"mine"}'
+        $went.Logged | Should -Contain 'INFO Changed 1 incident(s); 0 as asked already.'
+        # The incident is now as the first run left it.
+        $again = Invoke-IncidentRun -Record $record -Parameter $parameters
+        $again.Results[0].Result | Should -BeExactly 'as asked already'
+        $again.Results[0].Changes.Count | Should -Be 0
+        $again.Sent.Count | Should -Be 0
+        $again.Logged | Should -Contain 'INFO Changed 0 incident(s); 1 as asked already.'
+    }
+
+    It 'sends a comment once and every body as UTF-8' {
+        $record = [ordered]@{ id = '7'; status = 'active' }
+        $went = Invoke-IncidentRun -Record $record -Parameter @{ Id = '7'; Status = 'InProgress'; Comment = 'mine'; MaxRetries = 4; Write = $true }
+        $patch, $post = @($went.Requests | Where-Object { $_.Method -cne 'GET' })
+        $patch.Uri | Should -BeExactly 'https://graph.microsoft.com/v1.0/security/incidents/7'
+        $patch.MaxRetries | Should -Be 4
+        $post.Uri | Should -BeExactly 'https://graph.microsoft.com/v1.0/security/incidents/7/comments'
+        # Sent twice, a comment is there twice: it is never tried again.
+        $post.MaxRetries | Should -Be 1
+        $patch.ContentType | Should -BeExactly 'application/json; charset=utf-8'
+        $post.ContentType | Should -BeExactly 'application/json; charset=utf-8'
+        $went.Requests[0].MaxRetries | Should -Be 4
+    }
+
+    It 'sends nobody as null and no tags as an empty list' {
+        $record = [ordered]@{ id = '7'; status = 'active'; assignedTo = 'ana@example.com'; customTags = @('old') }
+        $went = Invoke-IncidentRun -Record $record -Parameter @{ Id = '7'; Unassign = $true; RemoveTag = 'old'; Write = $true }
+        $went.Sent[0].Json | Should -BeExactly '{"assignedTo":null,"customTags":[]}'
+    }
+
+    It 'resolves an incident with what it was and why' {
+        $record = [ordered]@{ id = '7'; status = 'active'; classification = 'unknown'; determination = 'unknown' }
+        $parameters = @{ Id = '7'; Status = 'Resolved'; Classification = 'FalsePositive'; Determination = 'NotMalicious'; ResolvingComment = 'A known scanner'; Write = $true }
+        $went = Invoke-IncidentRun -Record $record -Parameter $parameters
+        $went.Sent[0].Json | Should -BeExactly '{"status":"resolved","classification":"falsePositive","determination":"notMalicious","resolvingComment":"A known scanner"}'
+    }
+
+    It 'takes a classification away with -Classification NotSet' {
+        $record = [ordered]@{ id = '7'; status = 'active'; classification = 'falsePositive'; determination = 'other' }
+        $went = Invoke-IncidentRun -Record $record -Parameter @{ Id = '7'; Classification = 'NotSet'; Write = $true }
+        $went.Sent[0].Json | Should -BeExactly '{"classification":"unknown","determination":"unknown"}'
+    }
+
+    It 'asks Graph who -AssignToMe is' {
+        $record = [ordered]@{ id = '7'; status = 'active'; assignedTo = $null }
+        $went = Invoke-IncidentRun -Record $record -Parameter @{ Id = '7'; AssignToMe = $true; Write = $true } -Me 'sam@example.com'
+        $went.Requests[0].Uri | Should -BeExactly 'https://graph.microsoft.com/v1.0/me?$select=userPrincipalName'
+        $went.Sent[0].Json | Should -BeExactly '{"assignedTo":"sam@example.com"}'
+    }
+
+    It 'refuses -AssignToMe for a sign-in that is an app' {
+        $record = [ordered]@{ id = '7'; status = 'active' }
+        $went = Invoke-IncidentRun -Record $record -Parameter @{ Id = '7'; AssignToMe = $true; Write = $true } -Me ''
+        $went.Refused.Reason | Should -BeExactly 'this sign-in is an app, which is nobody to assign an incident to'
+        $went.Refused.Hint | Should -BeExactly 'name the owner with -AssignedTo'
+        @($went.Requests | Where-Object { $_.Uri -cmatch '/security/incidents/' }).Count | Should -Be 0
+    }
+
+    It 'refuses <Name> before it reads anything' -ForEach @(
+        @{ Name = 'two owners'; Parameter = @{ AssignedTo = 'ana@example.com'; Unassign = $true }; Reason = 'give one of -AssignedTo, -AssignToMe or -Unassign' }
+        @{ Name = 'an owner and me'; Parameter = @{ AssignedTo = 'ana@example.com'; AssignToMe = $true }; Reason = 'give one of -AssignedTo, -AssignToMe or -Unassign' }
+        @{ Name = 'an owner of spaces'; Parameter = @{ AssignedTo = '  ' }; Reason = 'name the owner, or use -Unassign' }
+        @{ Name = 'resolving without what it was'; Parameter = @{ Status = 'Resolved' }; Reason = 'resolving an incident records what it was' }
+        @{ Name = 'resolving as not set'; Parameter = @{ Status = 'Resolved'; Classification = 'NotSet' }; Reason = 'resolving an incident records what it was' }
+        @{ Name = 'a classification alone'; Parameter = @{ Classification = 'TruePositive' }; Reason = 'truePositive needs its determination' }
+        @{ Name = 'a determination of another classification'; Parameter = @{ Classification = 'FalsePositive'; Determination = 'Malware' }; Reason = "'malware' is not a determination of falsePositive" }
+        @{ Name = 'a determination alone'; Parameter = @{ Determination = 'Malware' }; Reason = 'a determination needs its classification' }
+        @{ Name = 'a reason for an incident not being resolved'; Parameter = @{ Status = 'Active'; ResolvingComment = 'done' }; Reason = 'only an incident being resolved takes the reason it was resolved' }
+        @{ Name = 'an empty comment'; Parameter = @{ Comment = ' ' }; Reason = 'a comment cannot be empty' }
+        @{ Name = 'a tag both added and removed'; Parameter = @{ AddTag = 'vip'; RemoveTag = 'vip' }; Reason = 'a tag cannot be both added and removed: vip' }
+        @{ Name = 'nothing to change'; Parameter = @{}; Reason = 'nothing to change' }
+        @{ Name = 'an id that is not a number'; Parameter = @{ Id = '7', 'INC-8'; Comment = 'mine' }; Reason = "'INC-8' is not an incident id (they are numbers)" }
+        @{ Name = 'an id with a path in it'; Parameter = @{ Id = '7/alerts'; Comment = 'mine' }; Reason = "'7/alerts' is not an incident id (they are numbers)" }
+    ) {
+        $record = [ordered]@{ id = '7'; status = 'active' }
+        $all = @{ Id = '7'; Write = $true }
+        foreach ($key in $Parameter.Keys) { $all[$key] = $Parameter[$key] }
+        $went = Invoke-IncidentRun -Record $record -Parameter $all
+        $went.Refused | Should -Not -BeNullOrEmpty
+        $went.Refused.Reason | Should -BeExactly $Reason
+        $went.Requests.Count | Should -Be 0
+    }
+
+    It 'takes ids from the pipeline, by value and by property, and changes an incident named twice once' {
+        $records = @([ordered]@{ id = '7'; status = 'active' }, [ordered]@{ id = '8'; status = 'active' })
+        $went = Invoke-IncidentRun -Record $records -Parameter @{ Comment = 'mine'; Write = $true } -Piped @('7', ' 007 ', [pscustomobject]@{ Id = '8' }, '8')
+        @($went.Results | ForEach-Object { $_.Id }) | Should -Be @('7', '8')
+        @($went.Requests | Where-Object { $_.Method -ceq 'GET' } | ForEach-Object { $_.Uri -creplace '.*/', '' }) | Should -Be @('7', '8')
+        @($went.Sent | ForEach-Object { "$($_.Method) $($_.Id)" }) | Should -Be @('POST 7', 'POST 8')
+    }
+
+    It 'stops with nothing changed when an incident cannot be found' {
+        $record = [ordered]@{ id = '7'; status = 'active' }
+        $went = Invoke-IncidentRun -Record $record -Parameter @{ Id = '7', '404'; Status = 'InProgress'; Write = $true }
+        $went.Refused.Reason | Should -BeExactly 'no incident 404'
+        $went.Sent.Count | Should -Be 0
+        $went.Results.Count | Should -Be 0
+    }
+
+    It 'returns how far it got when a change fails, writes the error and says what changing needs' {
+        $records = @(foreach ($number in '1', '2', '3') { [ordered]@{ id = $number; status = 'active' } })
+        $went = Invoke-IncidentRun -Record $records -Parameter @{ Id = '1', '2', '3'; Status = 'InProgress'; Write = $true } -Refuse '2'
+        @($went.Results | ForEach-Object { $_.Result }) | Should -Be @('changed', 'failed', 'not attempted')
+        @($went.Problems).Count | Should -Be 1
+        $went.Problems[0].Exception.Message | Should -BeExactly 'HTTP 403'
+        @($went.Logged | Where-Object { $_ -clike 'ERROR *SecurityIncident.ReadWrite.All*Security Operator*' }).Count | Should -Be 1
+        $went.Logged | Should -Contain 'INFO Changed 1 incident(s); 0 as asked already.'
+    }
+
+    It 'warns of an incident merged into another, and of more to change than one run changes' {
+        $records = @([ordered]@{ id = '1'; status = 'redirected'; redirectIncidentId = '9' }, [ordered]@{ id = '2'; status = 'active' }, [ordered]@{ id = '3'; status = 'active' })
+        $went = Invoke-IncidentRun -Record $records -Parameter @{ Id = '1', '2', '3'; Status = 'InProgress'; MaxChanges = 1 }
+        @($went.Results | ForEach-Object { $_.Result }) | Should -Be @('merged into 9', 'to change', 'to change')
+        $went.Logged | Should -Contain 'WARN Incident 1 was merged into 9: left alone.'
+        $went.Logged | Should -Contain 'WARN That is more than one run changes (1): -Write would change none without a higher -MaxChanges.'
+        $went.Sent.Count | Should -Be 0
+    }
+
+    It 'stops at a check that refuses even under -ErrorAction SilentlyContinue' {
+        # Outside a try, PowerShell passes over a bare throw under SilentlyContinue and carries on
+        # with the next line. Pester runs every test inside a try, so this runs in a runspace of
+        # its own, where nothing is above the call.
+        $manifest = Join-Path $PSScriptRoot '..' 'LibreDevOpsHelpers' 'LibreDevOpsHelpers.psd1'
+        $shell = [powershell]::Create()
+        try {
+            $null = $shell.AddScript({
+                    param($manifest)
+                    Import-Module $manifest -Force
+                    $global:IncidentCalls = 0
+                    $global:IncidentLogged = 0
+                    $module = @(Get-Module -All -Name LibreDevOpsHelpers.Defender)[0]
+                    & $module {
+                        function script:Invoke-LdoGraphRequest { $global:IncidentCalls++; [pscustomobject]@{ id = '7'; status = 'active' } }
+                        function script:Write-LdoLog { $global:IncidentLogged++ }
+                    }
+                    # Nothing is run unless the stand-in is what the module would call.
+                    $standIn = & $module { (Get-Command Invoke-LdoGraphRequest).ScriptBlock.ToString() -clike '*IncidentCalls*' }
+                    if (-not $standIn) { return [pscustomobject]@{ StandIn = $false } }
+                    $returned = @(Set-LdoDefenderIncident -Id 'INC-7' -Comment 'mine' -Write -ErrorAction SilentlyContinue)
+                    $over = @(Set-LdoDefenderIncident -Id '7' -AssignedTo 'ana@example.com' -Unassign -Write -ErrorAction SilentlyContinue)
+                    $callsWhenRefused = $global:IncidentCalls
+                    $loggedWhenRefused = $global:IncidentLogged
+                    $fine = @(Set-LdoDefenderIncident -Id '7' -Comment 'mine' -Write -ErrorAction SilentlyContinue)
+                    [pscustomobject]@{
+                        StandIn = $true; Returned = $returned.Count + $over.Count; Refused = $callsWhenRefused
+                        Summed = $loggedWhenRefused; Fine = @($fine | ForEach-Object { $_.Result }); Calls = $global:IncidentCalls
+                    }
+                }).AddArgument($manifest)
+            $found = @($shell.Invoke())[0]
+            $found.StandIn | Should -BeTrue
+            $found.Returned | Should -Be 0
+            $found.Refused | Should -Be 0
+            # It stopped there: it did not go on to sum up a run that never was.
+            $found.Summed | Should -Be 0
+            # The stand-in is in place: a run that is not refused reads, then adds its comment.
+            $found.Fine | Should -Be @('changed')
+            $found.Calls | Should -Be 2
+        }
+        finally {
+            $shell.Dispose()
         }
     }
 }
