@@ -2,7 +2,7 @@
 
 All notable changes to LibreDevOpsHelpers are recorded here.
 
-## Unreleased
+## 3.5.0
 
 ### Added
 - The AzurePolicy module: Azure Policy definitions evaluated and tested offline, each the twin of
