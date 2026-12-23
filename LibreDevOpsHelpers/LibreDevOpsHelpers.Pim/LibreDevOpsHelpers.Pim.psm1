@@ -52,7 +52,8 @@ $script:PimTooSoon = 'activated less than five minutes ago'
 # Microsoft refuses to deactivate a role in its first five minutes.
 $script:PimSettle = [timespan]::FromMinutes(5)
 # What a request can come back as that says it will not happen, and what it comes back as
-# while an approver has yet to answer.
+# while an approver has yet to answer. A deactivation that worked comes back revoked, since it is
+# the role that was.
 $script:PimRefused = @('Denied', 'AdminDenied', 'Failed', 'FailedAsResourceIsLocked', 'Canceled', 'Revoked', 'TimedOut', 'Invalid')
 $script:PimPending = @('PendingApproval', 'PendingAdminDecision')
 # What the service says when it refuses a request, and what to do about each. Microsoft's
@@ -976,7 +977,8 @@ function Send-LdoPimPlan {
         $answer = Invoke-LdoPimRequest -Run $Run -Method Post -Uri $uri -Body $Plan.Body
         $status = Get-LdoPimText -Record $answer -Name 'status'
     }
-    if ($status -in $script:PimRefused) { throw [LdoPimError]::new("the request for $($standing.Name) came back $status") }
+    $deactivates = @($Plan.Changes | Where-Object { $_.To -ceq 'eligible' }).Count -gt 0
+    if ($status -in $script:PimRefused -and -not ($deactivates -and $status -eq 'Revoked')) { throw [LdoPimError]::new("the request for $($standing.Name) came back $status") }
     if ($status -in $script:PimPending) { return $script:PimWaiting }
     return 'changed'
 }

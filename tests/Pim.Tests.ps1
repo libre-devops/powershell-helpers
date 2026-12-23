@@ -87,7 +87,8 @@ BeforeAll {
     # each area's API lists, and Rules each area's settings (Owners has those of a group's
     # owners, when they have any of their own). Sent is every request that would change something;
     # Answers is what the next of them come back with, in order (a status, or an error's Status
-    # and Body), Provisioned once they run out. Fail is an error for every path holding its key.
+    # and Body): once they run out Provisioned, or Revoked for a deactivation, as the service gives
+    # them. Fail is an error for every path holding its key.
     function New-Tenant {
         param([hashtable]$Eligible = @{}, [hashtable]$Active = @{}, [hashtable]$Requests = @{}, [hashtable]$Rules = @{}, [object[]]$Answers = @(), [hashtable]$Fail = @{})
         [pscustomobject]@{
@@ -164,7 +165,7 @@ BeforeAll {
                     if (-not $fits) { throw "unexpected $Method $path" }
                     $sent = if ($Body -is [string]) { $Body } else { $Body | ConvertTo-Json -Depth 10 }
                     $tenant.Sent.Add([pscustomobject]@{ Method = $Method.ToUpperInvariant(); Path = $path; Body = ($sent | ConvertFrom-Json -AsHashtable -DateKind String); MaxRetries = $MaxRetries })
-                    $answer = if ($tenant.Answers.Count -gt 0) { $tenant.Answers.Dequeue() } else { 'Provisioned' }
+                    $answer = if ($tenant.Answers.Count -gt 0) { $tenant.Answers.Dequeue() } elseif ($sent -match 'selfdeactivate') { 'Revoked' } else { 'Provisioned' }
                     if ($answer -isnot [string]) { & $fail $answer.Status $answer.Body }
                     return (& $reply $(if ($azure) { @{ properties = @{ status = $answer } } } else { @{ status = $answer } }))
                 }
