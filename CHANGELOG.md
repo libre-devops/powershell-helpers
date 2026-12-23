@@ -18,6 +18,14 @@ All notable changes to LibreDevOpsHelpers are recorded here.
   `-Store` adds the store rules: Marketplace policy 1140.9 and the Security Store's review.
   `-Quiet` answers whether anything failed, and `-Strict` counts a warning. A zip is read in
   memory, never unpacked to disk.
+- `Get-LdoCopilotApp` and `Publish-LdoCopilotApp`, the twins of `ldo copilot apps list`, `show` and
+  `publish`: the organisation's apps in its catalog, with each version and its state, and an app
+  package published to it, or with `-Update` a new version of an app. Publishing only says what it
+  would do unless given `-Write`: the package is checked offline first, an app or a version the
+  catalog holds already is left alone, and the package is sent once. `-Review` submits it for an
+  administrator to review. Graph publishes only for a signed-in user, so a service principal or a
+  managed identity is refused.
+- `Invoke-LdoGraphRequest` sends a `[byte[]]` body as it is, such as a zip's. It was turned into JSON.
 
 ### Changed
 - `Get-LdoDefenderPlan` without a name returns one object per plan. It returned a single object with

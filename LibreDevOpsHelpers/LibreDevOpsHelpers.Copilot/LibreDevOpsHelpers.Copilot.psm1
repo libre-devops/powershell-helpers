@@ -9,7 +9,11 @@ Set-StrictMode -Version Latest
 #
 # - JSON is read by this module's own reader. It refuses NaN and Infinity, which are not JSON and
 #   which Python lets through, and says where a file is not JSON in its own words.
+# - A manifest, an agent or a plugin that is JSON but not an object is a FAIL. The ldo CLI passes it.
+# - A finding on a list's item counts every item before it. The ldo CLI leaves out those that are
+#   not maps in a few places, and so names another.
 # - A zip that unpacks to more than 256 MB in all is refused, as one too big to read.
+# - Publish-LdoCopilotApp has no -MaxChanges: a run publishes one package.
 # - ldo copilot test, which runs an agent's KQL in the Kusto emulator, has no twin here.
 #
 # The schemas in schemas/ are Microsoft's files byte for byte, with index.json saying where each
@@ -427,16 +431,22 @@ class LdoCopilotPackages {
 
     # A zip, as the package its root says it is: unknown when its root says nothing.
     static [LdoCopilotTarget] ReadZip([string]$shown, [string]$real) {
+        $stream = $null
+        try { $stream = [System.IO.File]::OpenRead($real) }
+        catch { throw [LdoCopilotError]::new("$shown cannot be read as a zip: $($_.Exception.GetBaseException().Message)", '') }
+        try { return [LdoCopilotPackages]::ReadZip($shown, $stream) }
+        finally { $stream.Dispose() }
+    }
+
+    # The same, for a zip's bytes read already.
+    static [LdoCopilotTarget] ReadZip([string]$shown, [System.IO.Stream]$stream) {
         $bundle = [LdoCopilotBundle]::new($shown)
         $bundle.Zipped = $true
-        $stream = $null
+        $bundle.Size = $stream.Length
         $archive = $null
         try {
-            $stream = [System.IO.File]::OpenRead($real)
-            $bundle.Size = $stream.Length
-            # A name with no UTF-8 flag is in code page 437, as the zip format has it.
-            try { $archive = [System.IO.Compression.ZipArchive]::new($stream, [System.IO.Compression.ZipArchiveMode]::Read, $true, [System.Text.Encoding]::GetEncoding(437)) }
-            catch { throw [System.IO.InvalidDataException]::new('File is not a zip file') }
+            $archive = [LdoCopilotPackages]::Opened($stream)
+            if ($null -eq $archive) { throw [System.IO.InvalidDataException]::new('File is not a zip file') }
             [long]$unpacked = 0
             foreach ($entry in $archive.Entries) {
                 if ($entry.FullName.EndsWith('/')) { continue }
@@ -455,14 +465,25 @@ class LdoCopilotPackages {
         catch {
             throw [LdoCopilotError]::new("$shown cannot be read as a zip: $($_.Exception.GetBaseException().Message)", '')
         }
-        finally {
-            if ($null -ne $archive) { $archive.Dispose() }
-            if ($null -ne $stream) { $stream.Dispose() }
-        }
+        finally { if ($null -ne $archive) { $archive.Dispose() } }
         for ($at = 0; $at -lt [LdoCopilotPackages]::Markers.Count; $at++) {
             if ($bundle.Has([LdoCopilotPackages]::Markers[$at])) { return [LdoCopilotTarget]::new([LdoCopilotPackages]::MarkedKinds[$at], $bundle, '') }
         }
         return [LdoCopilotTarget]::new('unknown', $bundle, '')
+    }
+
+    # A zip to read, or null for what is not one. A name with no UTF-8 flag is in code page 437, as
+    # the zip format has it.
+    static [System.IO.Compression.ZipArchive] Opened([System.IO.Stream]$stream) {
+        try { return [System.IO.Compression.ZipArchive]::new($stream, [System.IO.Compression.ZipArchiveMode]::Read, $true, [System.Text.Encoding]::GetEncoding(437)) }
+        catch { return $null }
+    }
+
+    static [bool] IsZip([byte[]]$content) {
+        $archive = [LdoCopilotPackages]::Opened([System.IO.MemoryStream]::new($content, $false))
+        if ($null -eq $archive) { return $false }
+        $archive.Dispose()
+        return $true
     }
 
     # What a zip's entry holds, no more of it than it says it does: throws for one that holds more
@@ -2019,7 +2040,7 @@ function Get-LdoCopilotSchemaVersion {
     param([Parameter(Mandatory)][ValidateSet('app-manifest', 'declarative-agent', 'api-plugin')][string]$Kind)
 
     if ($null -eq $script:LdoCopilotIndex) {
-        $script:LdoCopilotIndex = (ConvertFrom-LdoJson -Path (Join-Path $PSScriptRoot 'schemas' 'index.json')).schemas
+        $script:LdoCopilotIndex = (ConvertFrom-LdoJson -Path (Join-Path (Join-Path $PSScriptRoot 'schemas') 'index.json')).schemas
     }
     $versions = @($script:LdoCopilotIndex | Where-Object { $_.kind -ceq $Kind } | ForEach-Object { $_.version } | Sort-Object { [version]$_ })
     return , [string[]]$versions
@@ -2035,7 +2056,7 @@ function Get-LdoCopilotSchema {
 
     $file = "$Kind-$Version.json"
     if (-not $script:LdoCopilotSchemas.ContainsKey($file)) {
-        $script:LdoCopilotSchemas[$file] = Read-LdoJsonSchema -Path (Join-Path $PSScriptRoot 'schemas' $file)
+        $script:LdoCopilotSchemas[$file] = Read-LdoJsonSchema -Path (Join-Path (Join-Path $PSScriptRoot 'schemas') $file)
     }
     return $script:LdoCopilotSchemas[$file]
 }
@@ -2126,4 +2147,578 @@ function Test-LdoCopilotPackage {
     }
 }
 
-Export-ModuleMember -Function 'Test-LdoCopilotPackage'
+# ---------------------------------------------------------------------------------------------
+# The organisation's app catalog (Graph): reading it, and publishing to it
+# ---------------------------------------------------------------------------------------------
+
+# Graph keeps an app under an id of its own, and the id in the package's manifest as the app's
+# externalId. Each version of an app is an app definition with a publishing state: published,
+# submitted (waiting for an administrator's review) or rejected. No call reads one app by its id,
+# so one is found by filtering the catalog on it
+# (learn.microsoft.com/en-us/graph/api/appcatalogs-list-teamsapps).
+$script:LdoCopilotCatalogUri = 'https://graph.microsoft.com/v1.0/appCatalogs/teamsApps'
+$script:LdoCopilotIdHint = 'give the id Get-LdoCopilotApp shows, or the id in the package''s manifest'
+$script:LdoCopilotReadHint = 'reading the app catalog needs AppCatalog.Read.All, AppCatalog.Submit or AppCatalog.ReadWrite.All on the Graph token'
+$script:LdoCopilotWriteHint = 'publishing needs a delegated Graph token with AppCatalog.ReadWrite.All, or AppCatalog.Submit to submit for review only (-Review), and updating an app needs the Teams Service Administrator role or higher'
+$script:LdoCopilotDelegatedHint = 'Graph publishes an app only for a signed-in user, and has no application permission for it: sign in as a person with Connect-AzAccount'
+$script:LdoCopilotUnsureHint = 'it was not sent again, in case it was taken: look before repeating it (an app just published can take a day or two to be listed)'
+# What Graph says when it refuses a package, and what to do about each.
+$script:LdoCopilotRefusals = [ordered]@{
+    VersionHasMajorLessThan1 = 'the catalog takes no version starting with 0: give the app 1.0.0 or later in its manifest.json'
+    VersionContainsOnlyNumbersDotSeparated = 'the catalog takes versions of numbers separated by dots only, such as 1.2.0'
+    UnableToParseTeamsAppManifest = 'the catalog could not read the package''s manifest: check it with Test-LdoCopilotPackage'
+}
+# How Azure PowerShell names the sign-ins that are an application's own.
+$script:LdoCopilotAppAccounts = @('ServicePrincipal', 'ManagedService', 'ClientAssertion')
+# The most failures a refused package names; Test-LdoCopilotPackage gives them all.
+$script:LdoCopilotFailsNamed = 3
+
+class LdoCopilotCatalog {
+    # Reading what Graph says of an app, and comparing versions as the catalog does.
+
+    # One property of a record as Graph gave it, or null when it is not there.
+    static [object] Field([object]$record, [string]$name) {
+        if ($record -isnot [System.Management.Automation.PSCustomObject]) { return $null }
+        $property = $record.PSObject.Properties[$name]
+        if ($null -eq $property) { return $null }
+        return $property.Value
+    }
+
+    static [string] Text([object]$record, [string]$name) {
+        $value = [LdoCopilotCatalog]::Field($record, $name)
+        if ($null -eq $value) { return '' }
+        return [string]::Format([cultureinfo]::InvariantCulture, '{0}', $value)
+    }
+
+    # The records in a list, or none for what is not a list.
+    static [object[]] Records([object]$value) {
+        $found = [System.Collections.Generic.List[object]]::new()
+        foreach ($item in [LdoCopilotText]::Items($value)) {
+            if ($item -is [System.Management.Automation.PSCustomObject]) { $found.Add($item) }
+        }
+        return $found.ToArray()
+    }
+
+    # A date in UTC, or null for one that is missing, unreadable, or 0001-01-01: not known.
+    static [object] When([object]$record, [string]$name) {
+        $value = [LdoCopilotCatalog]::Field($record, $name)
+        if ($value -is [string]) {
+            $read = [datetimeoffset]::MinValue
+            if (-not [datetimeoffset]::TryParse($value, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref]$read)) { return $null }
+            $value = $read.UtcDateTime
+        }
+        if ($value -isnot [datetime] -or $value.Year -le 1) { return $null }
+        return $value.ToUniversalTime()
+    }
+
+    # A version of numbers separated by dots, as numbers to compare, or null for one that is not
+    # written so: the catalog takes no other.
+    static [System.Numerics.BigInteger[]] VersionKey([string]$version) {
+        if ($version.Trim() -cnotmatch '\A[0-9]+(?:\.[0-9]+)*\z') { return $null }
+        return [System.Numerics.BigInteger[]]@(foreach ($part in $version.Trim().Split('.')) { [System.Numerics.BigInteger]::Parse($part, [cultureinfo]::InvariantCulture) })
+    }
+
+    # Below 0 when one version is before another, above 0 when it is after. One that is not
+    # numbers is before them all, and 1.2 is before 1.2.0.
+    static [int] Compare([string]$one, [string]$other) {
+        $left = [LdoCopilotCatalog]::VersionKey($one)
+        $right = [LdoCopilotCatalog]::VersionKey($other)
+        $lengths = @(foreach ($key in $left, $right) { if ($null -eq $key) { 0 } else { $key.Length } })
+        for ($at = 0; $at -lt [Math]::Min($lengths[0], $lengths[1]); $at++) {
+            $order = $left[$at].CompareTo($right[$at])
+            if ($order -ne 0) { return $order }
+        }
+        return $lengths[0].CompareTo($lengths[1])
+    }
+
+    static [bool] IsGuid([string]$value) { return $value.Trim() -match '\A[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\z' }
+
+    # Whose an access token is, by its claims: user (delegated), app (an application's own), or
+    # unknown for one that does not say or cannot be read.
+    static [string] IdentityOf([string]$token) {
+        $parts = $token.Split('.')
+        if ($parts.Length -ne 3) { return 'unknown' }
+        $payload = $parts[1].Replace('-', '+').Replace('_', '/')
+        $claims = $null
+        try {
+            $text = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($payload.PadRight($payload.Length + (4 - $payload.Length % 4) % 4, '=')))
+            $claims = ConvertFrom-Json -InputObject $text -AsHashtable
+        }
+        catch { return 'unknown' }
+        $kind = [LdoCopilotText]::Of($claims, 'idtyp')
+        if ([LdoCopilotText]::Filled($kind)) { return $kind }
+        if ([LdoCopilotText]::Filled([LdoCopilotText]::Of($claims, 'scp'))) { return 'user' }
+        if ([LdoCopilotText]::Holds([LdoCopilotText]::Of($claims, 'roles'))) { return 'app' }
+        return 'unknown'
+    }
+}
+
+function Get-LdoCopilotStatusCode {
+    # Internal: the HTTP status an error carries, or 0 when it carries none.
+    [OutputType([int])]
+    param([Parameter(Mandatory)]$ErrorRecord)
+
+    $exception = $ErrorRecord.Exception
+    if ($null -eq $exception -or $null -eq $exception.PSObject.Properties['Response']) { return 0 }
+    $response = $exception.Response
+    if ($null -eq $response -or $null -eq $response.PSObject.Properties['StatusCode']) { return 0 }
+    try { return [int]$response.StatusCode } catch { return 0 }
+}
+
+function ConvertTo-LdoCopilotGuid {
+    # Internal: an id as a lower-case GUID. An id that goes into an address or a filter comes
+    # through here first, so neither is ever built from anything else.
+    [OutputType([string])]
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Id, [string]$What = 'an app id')
+
+    if (-not [LdoCopilotCatalog]::IsGuid($Id)) { throw [LdoCopilotError]::new("not ${What}: $([LdoCopilotText]::Quoted($Id))", $script:LdoCopilotIdHint) }
+    return $Id.Trim().ToLowerInvariant()
+}
+
+function ConvertTo-LdoCopilotApp {
+    # Internal: an app as Graph gives it, as Get-LdoCopilotApp returns it: its versions oldest
+    # first, and the latest one's version, state and date beside its ids.
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)]$Record)
+
+    $versions = [System.Collections.Generic.List[object]]::new()
+    foreach ($definition in [LdoCopilotCatalog]::Records([LdoCopilotCatalog]::Field($Record, 'appDefinitions'))) {
+        $state = [LdoCopilotCatalog]::Text($definition, 'publishingState')
+        $said = [LdoCopilotCatalog]::Text($definition, 'shortDescription')
+        $version = [pscustomobject]@{
+            Id = [LdoCopilotCatalog]::Text($definition, 'id')
+            Version = [LdoCopilotCatalog]::Text($definition, 'version')
+            State = $(if ($state) { $state })
+            ShortDescription = $(if ($said) { $said })
+            Changed = [LdoCopilotCatalog]::When($definition, 'lastModifiedDateTime')
+        }
+        $at = $versions.Count
+        while ($at -gt 0 -and [LdoCopilotCatalog]::Compare($versions[$at - 1].Version, $version.Version) -gt 0) { $at-- }
+        $versions.Insert($at, $version)
+    }
+    $latest = if ($versions.Count) { $versions[$versions.Count - 1] }
+    # Graph writes the value both organization and Organization.
+    $method = [LdoCopilotCatalog]::Text($Record, 'distributionMethod').ToLowerInvariant()
+    return [pscustomobject]@{
+        Name = [LdoCopilotCatalog]::Text($Record, 'displayName')
+        Id = [LdoCopilotCatalog]::Text($Record, 'id')
+        ManifestId = [LdoCopilotCatalog]::Text($Record, 'externalId')
+        DistributionMethod = $(if ($method) { $method })
+        Version = $(if ($latest) { $latest.Version })
+        State = $(if ($latest) { $latest.State })
+        Changed = $(if ($latest) { $latest.Changed })
+        Versions = $versions.ToArray()
+    }
+}
+
+function Read-LdoCopilotCatalog {
+    # Internal: the apps in the catalog that a filter takes, each with its versions, from every
+    # page of the answer.
+    [OutputType([object[]])]
+    param([Parameter(Mandatory)][string]$Filter, [int]$MaxRetries = 5)
+
+    $apps = [System.Collections.Generic.List[object]]::new()
+    $uri = '{0}?$filter={1}&$expand=appDefinitions' -f $script:LdoCopilotCatalogUri, [uri]::EscapeDataString($Filter)
+    while ($uri) {
+        try { $page = Invoke-LdoGraphRequest -Uri $uri -MaxRetries $MaxRetries }
+        catch {
+            if ((Get-LdoCopilotStatusCode -ErrorRecord $_) -in @(401, 403)) { Write-LdoLog -Level ERROR -Message $script:LdoCopilotReadHint }
+            throw
+        }
+        $value = [LdoCopilotCatalog]::Field($page, 'value')
+        if (-not [LdoCopilotText]::IsList($value)) { throw [LdoCopilotError]::new('App catalog (Microsoft Graph): the response has no ''value'' array', '') }
+        foreach ($record in [LdoCopilotCatalog]::Records($value)) { $apps.Add((ConvertTo-LdoCopilotApp -Record $record)) }
+        $uri = [LdoCopilotCatalog]::Text($page, '@odata.nextLink')
+        # The next page is asked for with the token, which goes to Graph and nowhere else.
+        if ($uri -and -not $uri.StartsWith('https://graph.microsoft.com/', [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw [LdoCopilotError]::new('App catalog (Microsoft Graph): refusing to send a token to the address given for the next page', 'it is not on https://graph.microsoft.com')
+        }
+    }
+    return , $apps.ToArray()
+}
+
+function Find-LdoCopilotApp {
+    # Internal: the app with Graph's id, or else the one whose manifest's id it is. Throws when
+    # there is neither, and for a manifest id more than one app gives.
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Id, [int]$MaxRetries = 5)
+
+    $wanted = ConvertTo-LdoCopilotGuid -Id $Id
+    $found = Read-LdoCopilotCatalog -Filter "id eq '$wanted'" -MaxRetries $MaxRetries
+    if ($found.Count -gt 0) { return $found[0] }
+    # The catalog keeps a manifest's id as the manifest wrote it, so it is asked for as written.
+    $found = Read-LdoCopilotCatalog -Filter "externalId eq '$($Id.Trim())'" -MaxRetries $MaxRetries
+    if ($found.Count -gt 1) {
+        throw [LdoCopilotError]::new("$($found.Count) apps in the catalog give the manifest id ${wanted}: $($found.Id -join ', ')", 'give the one meant by the id Get-LdoCopilotApp shows')
+    }
+    if ($found.Count -eq 0) { throw [LdoCopilotError]::new("no app in the catalog has the id $wanted", $script:LdoCopilotIdHint) }
+    return $found[0]
+}
+
+function Get-LdoCopilotApp {
+    <#
+    .SYNOPSIS
+        Lists the organisation's own apps in its app catalog, or gives one.
+
+    .DESCRIPTION
+        Reads the catalog of Teams and Microsoft 365 Copilot apps through Graph. Each app comes
+        with its two ids (the catalog's, and the one in its manifest), its latest version with its
+        state (published, submitted for review, or rejected), and every version, oldest first.
+
+        An app just published can take a day or two to be listed.
+
+        Needs an Az context whose Graph token carries AppCatalog.Read.All, AppCatalog.Submit or
+        AppCatalog.ReadWrite.All. The twin of the ldo CLI's ldo copilot apps list and
+        ldo copilot apps show.
+
+    .PARAMETER Id
+        One app: its id in the catalog, or else the id in its manifest. Without it, every app of
+        the organisation's own is returned.
+
+    .PARAMETER MaxRetries
+        Maximum attempts per call. Defaults to 5.
+
+    .EXAMPLE
+        Get-LdoCopilotApp | Format-Table Name, Version, State, Changed, Id
+
+    .EXAMPLE
+        (Get-LdoCopilotApp -Id aaaaaaaa-0000-0000-0000-000000000001).Versions
+
+    .OUTPUTS
+        System.Management.Automation.PSCustomObject: Name, Id, ManifestId, DistributionMethod,
+        Version, State and Changed (the latest version's), and Versions, each with its Id,
+        Version, State, ShortDescription and Changed.
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Position = 0)][ValidateNotNullOrEmpty()][string]$Id,
+        [ValidateRange(1, 100)][int]$MaxRetries = 5
+    )
+
+    try {
+        if ($PSBoundParameters.ContainsKey('Id')) { return Find-LdoCopilotApp -Id $Id -MaxRetries $MaxRetries }
+        $apps = Read-LdoCopilotCatalog -Filter "distributionMethod eq 'organization'" -MaxRetries $MaxRetries
+    }
+    catch { $PSCmdlet.ThrowTerminatingError($_) }
+    Write-LdoLog -Level INFO -Message "$($apps.Count) app(s) in the catalog."
+    return $apps
+}
+
+function Read-LdoCopilotAppPackage {
+    # Internal: an app package to publish: its bytes, the app's id, version and name as its
+    # manifest gives them, and the package as read from those bytes, to check. Throws for a file
+    # that is not a zip, or whose manifest.json cannot be used.
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)][string]$Shown, [Parameter(Mandatory)][string]$Real)
+
+    $shownAs = [LdoCopilotPackages]::Tidy($Shown)
+    if ([System.IO.Directory]::Exists($Real)) { throw [LdoCopilotError]::new("$shownAs is a folder", 'give the app package''s .zip') }
+    if (-not [System.IO.File]::Exists($Real)) { throw [LdoCopilotError]::new("$shownAs does not exist", 'give the app package''s .zip') }
+    try { $content = [System.IO.File]::ReadAllBytes($Real) }
+    catch { throw [LdoCopilotError]::new("cannot read ${shownAs}: $($_.Exception.GetBaseException().Message)", '') }
+    if (-not [LdoCopilotPackages]::IsZip($content)) { throw [LdoCopilotError]::new("$shownAs is not a zip", 'give the app package''s .zip') }
+    $target = [LdoCopilotPackages]::ReadZip($shownAs, [System.IO.MemoryStream]::new($content, $false))
+
+    $bundle = $target.Bundle
+    if ($bundle.Skipped.Contains('manifest.json')) { throw [LdoCopilotError]::new("${shownAs}: manifest.json is too big to read", '') }
+    if (-not $bundle.Has('manifest.json')) {
+        throw [LdoCopilotError]::new("$shownAs has no manifest.json at its root", 'an app package holds manifest.json beside its icons, in no folder')
+    }
+    $text = [LdoCopilotPackages]::Decoded($bundle.Files['manifest.json'])
+    if ($null -eq $text) { throw [LdoCopilotError]::new("${shownAs}: manifest.json is not JSON: it is not UTF-8 text", '') }
+    try { $documents = Read-LdoCopilotJson -Text $text }
+    catch { throw [LdoCopilotError]::new("${shownAs}: manifest.json$($_.Exception.Message -creplace '\Ait', '')", '') }
+    if ($documents.Count -ne 1) { throw [LdoCopilotError]::new("${shownAs}: manifest.json is not JSON: it holds more than one document", '') }
+    $manifest = $documents[0]
+    if (-not [LdoCopilotText]::IsMap($manifest)) { throw [LdoCopilotError]::new("${shownAs}: manifest.json is not a JSON object", '') }
+
+    # A value that is not there is nothing, and one that is not text is written as text.
+    $written = @{}
+    foreach ($key in 'id', 'version', 'name') {
+        $value = if ($key -ceq 'name') { [LdoCopilotText]::Of([LdoCopilotText]::Of($manifest, 'name'), 'short') } else { [LdoCopilotText]::Of($manifest, $key) }
+        $written[$key] = if ($null -eq $value) { '' } else { [LdoCopilotText]::Plain($value).Trim() }
+    }
+    if (-not [LdoCopilotCatalog]::IsGuid($written.id)) {
+        throw [LdoCopilotError]::new("${shownAs}: the manifest's id is not a GUID: $([LdoCopilotText]::Quoted($written.id))", 'every app in a catalog has a GUID of its own as its id')
+    }
+    if (-not $written.version) { throw [LdoCopilotError]::new("${shownAs}: the manifest gives the app no version", '') }
+    return [pscustomobject]@{
+        Shown = $shownAs
+        FileName = [System.IO.Path]::GetFileName($Real)
+        Content = $content
+        AppId = $written.id
+        Version = $written.version
+        Name = $(if ($written.name) { $written.name } else { $written.id })
+        Target = $target
+    }
+}
+
+function Assert-LdoCopilotPackageCheck {
+    # Internal: throws naming the first few things the offline check fails a package on.
+    [OutputType([void])]
+    param([Parameter(Mandatory)]$Package)
+
+    $report = [LdoCopilotReport]::new()
+    [LdoCopilotCheck]::Run($Package.Target, $report, $false)
+    $failures = @($report.Findings | Where-Object Level -CEQ 'FAIL')
+    if ($failures.Count -eq 0) { return }
+    $named = foreach ($failure in ($failures | Select-Object -First $script:LdoCopilotFailsNamed)) {
+        "$(if ($failure.Path) { "$($failure.File) $($failure.Path)" } else { $failure.File }): $($failure.Message)"
+    }
+    $more = $failures.Count - $script:LdoCopilotFailsNamed
+    throw [LdoCopilotError]::new(
+        "$($Package.Shown) fails $($failures.Count) check(s): $($named -join '; ')$(if ($more -gt 0) { "; and $more more" })",
+        "see them all with Test-LdoCopilotPackage -Path '$($Package.Shown.Replace("'", "''"))'")
+}
+
+function Get-LdoCopilotVersionProblem {
+    # Internal: why the catalog would refuse a version, or nothing.
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string]$Version)
+
+    $key = [LdoCopilotCatalog]::VersionKey($Version)
+    if ($null -eq $key) { return "given the version $([LdoCopilotText]::Quoted($Version)), and the catalog takes only numbers separated by dots, such as 1.2.0" }
+    if ($key[0] -lt 1) { return "given the version $Version, and the catalog takes none starting with 0" }
+    return ''
+}
+
+function Get-LdoCopilotUpdateProblem {
+    # Internal: why a package cannot be a new version of an app, or nothing.
+    [OutputType([string])]
+    param([Parameter(Mandatory)]$Package, [Parameter(Mandatory)]$App)
+
+    if ($App.DistributionMethod -cne 'organization') { return "a $(if ($App.DistributionMethod) { $App.DistributionMethod } else { 'store' }) app, which only its publisher updates" }
+    if ($App.ManifestId -ne $Package.AppId) {
+        return "published from another manifest: the app's manifest id is $($App.ManifestId), the package's $($Package.AppId)"
+    }
+    $newer = @($App.Versions | Where-Object { [LdoCopilotCatalog]::Compare($_.Version, $Package.Version) -gt 0 })
+    if ($newer.Count -gt 0) { return "at version $($newer[-1].Version) in the catalog already, later than the package's $($Package.Version)" }
+    return Get-LdoCopilotVersionProblem -Version $Package.Version
+}
+
+function Get-LdoCopilotPublishPlan {
+    # Internal: what publishing a package would change, given the app it is a new version of
+    # (Updated), or for a new app those in the catalog with its manifest's id (There). Changes are
+    # what a person is shown, Problem why the package is not published at all, and a plan with
+    # neither is one the catalog holds already.
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)]$Package, $Updated, [AllowEmptyCollection()][object[]]$There = @(), [switch]$Review)
+
+    $wanted = if ($Review) { 'submitted' } else { 'published' }
+    $changes = [System.Collections.Generic.List[object]]::new()
+    $problem = ''
+    if ($null -eq $Updated) {
+        if ($There.Count -gt 0) { $problem = "in the catalog already as $($There[0].Id) (a new version goes with -Update $($There[0].Id))" }
+        else { $problem = Get-LdoCopilotVersionProblem -Version $Package.Version }
+        if (-not $problem) {
+            $changes.Add([pscustomobject]@{ Field = 'version'; From = $null; To = $Package.Version })
+            $changes.Add([pscustomobject]@{ Field = 'state'; From = $null; To = $wanted })
+        }
+    }
+    else {
+        $problem = Get-LdoCopilotUpdateProblem -Package $Package -App $Updated
+        $held = @($Updated.Versions | Where-Object Version -CEQ $Package.Version)
+        if (-not $problem -and $held.Count -gt 0) {
+            $state = $held[-1].State
+            $version = $held[-1].Version
+            # Published, or waiting for the review asked for, is as asked.
+            if ($state -ceq 'published' -or ($Review -and $state -ceq 'submitted')) { $problem = '' }
+            elseif ($state -ceq 'submitted') { $problem = "waiting for review of version $version already" }
+            elseif ($state -ceq 'rejected') { $problem = "rejected at version $version (a later version can be published)" }
+            else { $problem = "at version $version in the catalog already ($(if ($state) { $state } else { 'state unknown' }))" }
+        }
+        elseif (-not $problem) {
+            $changes.Add([pscustomobject]@{ Field = 'version'; From = $Updated.Version; To = $Package.Version })
+            if ($Updated.State -cne $wanted) { $changes.Add([pscustomobject]@{ Field = 'state'; From = $Updated.State; To = $wanted }) }
+        }
+    }
+    return [pscustomobject]@{ App = $Updated; Problem = $problem; Changes = $changes.ToArray() }
+}
+
+function Send-LdoCopilotPackage {
+    # Internal: publish a package as a new app, or as a new version of the app with an id. An app
+    # sent twice is two apps, or a refusal, so it is sent once and never again on a failure.
+    [OutputType([void])]
+    param([Parameter(Mandatory)][byte[]]$Content, [string]$AppId, [switch]$Review)
+
+    $uri = $script:LdoCopilotCatalogUri
+    if ($AppId) { $uri = "$uri/$(ConvertTo-LdoCopilotGuid -Id $AppId)/appDefinitions" }
+    if ($Review) { $uri = "${uri}?requiresReview=true" }
+    $answer = Invoke-LdoGraphRequest -Method Post -Uri $uri -Body $Content -ContentType 'application/zip' -MaxRetries 1
+
+    # A package with mistakes in its manifest can be answered with an error whose status is 200
+    # (learn.microsoft.com/en-us/graph/api/teamsapp-publish).
+    $refused = [LdoCopilotCatalog]::Field($answer, 'error')
+    if ($null -eq $refused) { return }
+    $inner = [LdoCopilotCatalog]::Field($refused, 'innerError')
+    $problems = foreach ($detail in [LdoCopilotCatalog]::Records([LdoCopilotCatalog]::Field($inner, 'details'))) {
+        $where = [LdoCopilotCatalog]::Text($detail, 'target')
+        $code = [LdoCopilotCatalog]::Text($detail, 'code')
+        "$(if ($where) { $where } else { 'manifest' }): $([LdoCopilotCatalog]::Text($detail, 'message'))$(if ($code) { " ($code)" })"
+    }
+    $said = @($problems) -join '; '
+    if (-not $said) { $said = [LdoCopilotCatalog]::Text($refused, 'message') }
+    if (-not $said) { $said = 'the package was refused' }
+    $code = [LdoCopilotCatalog]::Text($inner, 'code') + ' ' + [LdoCopilotCatalog]::Text($refused, 'code')
+    throw [LdoCopilotError]::new("App catalog (Microsoft Graph): $said", (Get-LdoCopilotRefusalHint -Said "$said $code"))
+}
+
+function Get-LdoCopilotRefusalHint {
+    # Internal: what to do about what Graph said when it refused a package, or nothing.
+    [OutputType([string])]
+    param([AllowEmptyString()][string]$Said)
+
+    foreach ($marker in $script:LdoCopilotRefusals.Keys) {
+        if ($Said.Contains($marker, [System.StringComparison]::OrdinalIgnoreCase)) { return $script:LdoCopilotRefusals[$marker] }
+    }
+    return ''
+}
+
+function Assert-LdoCopilotSignIn {
+    # Internal: throws when whoever is signed in is an application, which Graph publishes nothing
+    # for: by the Az context, and with -Token by the Graph token too, for a context that does not
+    # say. The token is only read here, and never shown.
+    [OutputType([void])]
+    param([switch]$Token)
+
+    $context = try { Get-AzContext -ErrorAction SilentlyContinue } catch { $null }
+    $account = if ($null -ne $context) { $context.Account }
+    $kind = if ($null -ne $account -and $null -ne $account.PSObject.Properties['Type']) { [string]$account.Type }
+    if ($script:LdoCopilotAppAccounts -contains $kind) {
+        throw [LdoCopilotError]::new("Azure PowerShell is signed in as an application ($kind)", $script:LdoCopilotDelegatedHint)
+    }
+    if ($Token -and [LdoCopilotCatalog]::IdentityOf((Get-LdoGraphToken)) -ceq 'app') {
+        throw [LdoCopilotError]::new('Azure PowerShell is signed in as an application', $script:LdoCopilotDelegatedHint)
+    }
+}
+
+function Publish-LdoCopilotApp {
+    <#
+    .SYNOPSIS
+        Publishes an app package to the organisation's app catalog, or a new version of an app in
+        it, and only says what it would publish unless given -Write.
+
+    .DESCRIPTION
+        A Microsoft 365 Copilot agent is an app package: a zip with manifest.json at its root. The
+        package is checked offline first, as Test-LdoCopilotPackage checks it, and one that fails
+        is refused with nothing sent. The catalog is read next, and what would change is worked
+        out from it. Without -Write nothing is published: the package is returned with the
+        changes it would make.
+
+        A package whose manifest's id is in the catalog already is left alone (a new version goes
+        with -Update), and so is a version the app has already, so a second run publishes nothing.
+        A version older than the app's latest, or one starting with 0, is left alone too, and why
+        is said in a warning. The package is sent once and never again on a failure, since a
+        request that was not answered may still have been taken. An app just published can take a
+        day or two to be listed.
+
+        Graph publishes an app only for a signed-in user: it has no application permission for it,
+        so a service principal or a managed identity is refused before anything is sent. The Graph
+        token needs AppCatalog.ReadWrite.All (AppCatalog.Submit is enough for -Review), and a new
+        version also needs the Teams Service Administrator role or higher. Azure PowerShell's own
+        Graph token carries neither permission unless an administrator has consented to it for
+        Azure PowerShell. The twin of the ldo CLI's ldo copilot apps publish.
+
+    .PARAMETER Path
+        The app package: a zip with manifest.json at its root.
+
+    .PARAMETER Update
+        Publish the package as a new version of this app, by its id as Get-LdoCopilotApp shows it
+        or the id in its manifest.
+
+    .PARAMETER Review
+        Submit the package for an administrator to review, rather than publish it: all that
+        AppCatalog.Submit allows.
+
+    .PARAMETER Write
+        Publish it, rather than only say what would be.
+
+    .PARAMETER MaxRetries
+        Maximum attempts per call that reads. Defaults to 5. The package is sent once whatever
+        this is.
+
+    .EXAMPLE
+        Publish-LdoCopilotApp -Path ./dist/agent.zip
+
+        Says what publishing the package would change, and publishes nothing.
+
+    .EXAMPLE
+        Publish-LdoCopilotApp -Path ./dist/agent.zip -Write
+
+    .EXAMPLE
+        Publish-LdoCopilotApp -Path ./dist/agent.zip -Update aaaaaaaa-0000-0000-0000-000000000001 -Review -Write
+
+        Submits a new version of an app for an administrator to review.
+
+    .OUTPUTS
+        System.Management.Automation.PSCustomObject: App (its name), Package (the file's name),
+        Result (to change, changed, submitted for review, as asked already, failed, or why it was
+        left alone) and Changes, each a Field with its value From and To.
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory, Position = 0)][ValidateNotNullOrEmpty()][string]$Path,
+        [ValidateNotNullOrEmpty()][string]$Update,
+        [switch]$Review,
+        [switch]$Write,
+        [ValidateRange(1, 100)][int]$MaxRetries = 5
+    )
+
+    $stopped = $null
+    try {
+        Assert-LdoCopilotSignIn
+        $package = Read-LdoCopilotAppPackage -Shown $Path -Real $PSCmdlet.GetUnresolvedProviderPathFromPSPath($Path)
+        Assert-LdoCopilotPackageCheck -Package $package
+        Assert-LdoCopilotSignIn -Token
+        if ($PSBoundParameters.ContainsKey('Update')) {
+            $plan = Get-LdoCopilotPublishPlan -Package $package -Updated (Find-LdoCopilotApp -Id $Update -MaxRetries $MaxRetries) -Review:$Review
+        }
+        else {
+            $there = Read-LdoCopilotCatalog -Filter "externalId eq '$($package.AppId)'" -MaxRetries $MaxRetries
+            $plan = Get-LdoCopilotPublishPlan -Package $package -There $there -Review:$Review
+        }
+
+        if ($plan.Changes.Count -eq 0) { $result = if ($plan.Problem) { $plan.Problem } else { 'as asked already' } }
+        elseif (-not $Write) { $result = 'to change' }
+        else {
+            try {
+                Send-LdoCopilotPackage -Content $package.Content -AppId $(if ($null -ne $plan.App) { $plan.App.Id }) -Review:$Review
+                $result = if ($Review) { 'submitted for review' } else { 'changed' }
+            }
+            catch {
+                $stopped = $_
+                $result = 'failed'
+            }
+        }
+    }
+    catch {
+        # Under -ErrorAction SilentlyContinue a bare throw is passed over and the function carries
+        # on, past the check that refused. This always stops it.
+        $PSCmdlet.ThrowTerminatingError($_)
+    }
+
+    if ($plan.Problem) { Write-LdoLog -Level WARN -Message "App $($package.Name) was $($plan.Problem): left alone." }
+    $same = [int]($result -ceq 'as asked already')
+    if (-not $Write) { Write-LdoLog -Level INFO -Message "$([int]($result -ceq 'to change')) app(s) to change, $same as asked already (-Write makes the changes)." }
+    elseif ($result -ceq 'submitted for review') { Write-LdoLog -Level INFO -Message '1 app(s) submitted for review.' }
+    else { Write-LdoLog -Level INFO -Message "Changed $([int]($result -ceq 'changed')) app(s); $same as asked already." }
+    [pscustomobject]@{ App = $package.Name; Package = $package.FileName; Result = $result; Changes = $plan.Changes }
+    if ($null -ne $stopped) {
+        # Its own error says what to do; what came from Graph is told with it.
+        if ($stopped.Exception -isnot [LdoCopilotError]) {
+            $status = Get-LdoCopilotStatusCode -ErrorRecord $stopped
+            $hint = Get-LdoCopilotRefusalHint -Said "$(if ($stopped.ErrorDetails) { $stopped.ErrorDetails.Message }) $($stopped.Exception.Message)"
+            if (-not $hint -and $status -in @(401, 403)) { $hint = $script:LdoCopilotWriteHint }
+            if (-not $hint -and ($status -eq 0 -or $status -ge 500)) { $hint = $script:LdoCopilotUnsureHint }
+            if ($hint) { Write-LdoLog -Level ERROR -Message $hint }
+        }
+        $PSCmdlet.WriteError($stopped)
+    }
+}
+
+Export-ModuleMember -Function `
+    Test-LdoCopilotPackage, `
+    Get-LdoCopilotApp, `
+    Publish-LdoCopilotApp

@@ -2,10 +2,13 @@ BeforeAll {
     $manifest = Join-Path $PSScriptRoot '..' 'LibreDevOpsHelpers' 'LibreDevOpsHelpers.psd1'
     Import-Module $manifest -Force
 
-    # Az.Accounts is not installed in CI, so provide a stub for Get-AzAccessToken that
-    # the token tests can Mock. Only defined when the real command is absent.
+    # Az.Accounts is not installed in CI, so provide stubs for Get-AzAccessToken and
+    # Get-AzContext that the token tests can Mock. Only defined when the real ones are absent.
     if (-not (Get-Command Get-AzAccessToken -ErrorAction SilentlyContinue)) {
         function global:Get-AzAccessToken { param($ResourceUrl) }
+    }
+    if (-not (Get-Command Get-AzContext -ErrorAction SilentlyContinue)) {
+        function global:Get-AzContext { [CmdletBinding()] param() }
     }
 
     # Builds an error record that looks like a failed Invoke-RestMethod call with the
@@ -108,6 +111,26 @@ Describe 'Get-LdoGraphErrorDetail' {
         $record = [System.Management.Automation.ErrorRecord]::new(
             [System.Exception]::new('dns fail'), 'id', 'NotSpecified', $null)
         Get-LdoGraphErrorDetail -ErrorRecord $record | Should -Match 'No HTTP response'
+    }
+}
+
+Describe 'Invoke-LdoGraphRequest' {
+
+    It 'sends <Name>' -ForEach @(
+        @{ Name = 'text as it is'; Body = 'a,b'; Type = 'text/csv'; Sent = 'a,b' }
+        @{ Name = 'an object as JSON'; Body = @{ a = 1 }; Type = 'application/json'; Sent = "{`n  `"a`": 1`n}" }
+        @{ Name = 'bytes as they are'; Body = [byte[]]@(80, 75, 3, 4, 0, 255); Type = 'application/zip'; Sent = [byte[]]@(80, 75, 3, 4, 0, 255) }
+        @{ Name = 'one byte as it is'; Body = [byte[]]@(80); Type = 'application/zip'; Sent = [byte[]]@(80) }
+    ) {
+        InModuleScope LibreDevOpsHelpers.Graph -Parameters @{ Body = $Body; Type = $Type; Sent = $Sent } {
+            Mock Get-LdoGraphToken { 'tok' }
+            $script:asked = $null
+            Mock Invoke-RestMethod { $script:asked = @{ Body = $Body; ContentType = $ContentType } }
+            Invoke-LdoGraphRequest -Method Post -Uri 'https://graph.microsoft.com/v1.0/things' -Body $Body -ContentType $Type
+            , $script:asked.Body | Should -BeOfType $Sent.GetType()
+            ($script:asked.Body -join ' ') -replace "`r" | Should -BeExactly ($Sent -join ' ')
+            $script:asked.ContentType | Should -BeExactly $Type
+        }
     }
 }
 

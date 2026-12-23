@@ -180,12 +180,13 @@ BeforeAll {
 AfterAll { Set-LdoLogLevel -Level INFO }
 
 Describe 'Copilot module surface' {
-    It 'exports <_>' -ForEach @('Test-LdoCopilotPackage') {
+    It 'exports <_>' -ForEach @('Test-LdoCopilotPackage', 'Get-LdoCopilotApp', 'Publish-LdoCopilotApp') {
         Get-Command -Module LibreDevOpsHelpers -Name $_ | Should -Not -BeNullOrEmpty
     }
 
     It 'does not export its internals' {
-        Get-Command -Module LibreDevOpsHelpers -Name 'Read-LdoCopilot*', 'Get-LdoCopilotSchema*' | Should -BeNullOrEmpty
+        Get-Command -Module LibreDevOpsHelpers -Name '*-LdoCopilot*' | ForEach-Object Name | Sort-Object |
+            Should -BeExactly @('Get-LdoCopilotApp', 'Publish-LdoCopilotApp', 'Test-LdoCopilotPackage')
     }
 }
 
@@ -1240,5 +1241,494 @@ Describe 'Test-LdoCopilotPackage' {
         try { $told = Test-LdoCopilotPackage -Path $file 3>&1 2>$null }
         finally { Set-LdoLogLevel -Level FATAL }
         @($told | Where-Object { $_ -is [System.Management.Automation.WarningRecord] }).Count | Should -Be 0
+    }
+}
+
+Describe 'The app catalog' {
+    BeforeAll {
+        # Az.Accounts may not be installed: a stand-in for the tests to mock.
+        if (-not (Get-Command Get-AzContext -ErrorAction SilentlyContinue)) {
+            function global:Get-AzContext { [CmdletBinding()] param() }
+        }
+
+        $script:AppId = 'aaaaaaaa-0000-0000-0000-000000000001'
+        $script:OtherAppId = 'aaaaaaaa-0000-0000-0000-000000000002'
+        $script:ManifestId = 'bbbbbbbb-0000-0000-0000-000000000001'
+        $script:Apps = 'https://graph.microsoft.com/v1.0/appCatalogs/teamsApps'
+
+        # The catalog's app for the manifest's id, with a version and its state in each of Version
+        # ("1.0.0 published").
+        function Get-App([string[]]$Version = @(), [string]$Id = $script:AppId, [string]$Method = 'Organization', [string]$External = $script:ManifestId) {
+            return [ordered]@{
+                id = $Id; externalId = $External; displayName = 'Helper'; distributionMethod = $Method
+                appDefinitions = @(foreach ($one in $Version) {
+                        $number, $state = $one -split ' ', 2
+                        [ordered]@{
+                            id = "def-$number"; teamsAppId = $Id; version = $number; publishingState = $state
+                            shortDescription = 'Answers questions'; lastModifiedDateTime = '2026-12-01T10:00:00Z'
+                        }
+                    })
+            }
+        }
+
+        # An access token with these claims.
+        function Get-Token([hashtable]$Claims) {
+            $parts = foreach ($part in @{ alg = 'none' }, $Claims) {
+                [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $part -Compress))).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+            }
+            return ($parts -join '.') + '.c2lnbmF0dXJl'
+        }
+
+        # A package whose manifest has a version, and nothing the offline check fails.
+        function New-Package([string]$Version = '1.1.0', [string]$Id = $script:ManifestId, [hashtable]$Change = @{}) {
+            $manifest = Get-AppManifest
+            $manifest.version = $Version
+            $manifest.id = $Id
+            $manifest.name.short = 'Helper'
+            $agent = Get-Agent
+            $agent.name = 'Helper'
+            $files = Get-PackageFile (@{ 'manifest.json' = $manifest; 'declarativeAgent.json' = $agent } + $Change)
+            return New-Zip $files -Name 'appPackage.zip'
+        }
+
+        # Runs a command over a catalog held here in place of Graph. Answer is what a publish is
+        # answered with, and Fail an HTTP status it fails with instead (-1: no answer). Gives what
+        # the command returned, the errors it wrote, the error that stopped it, every request, what
+        # was sent to the catalog, and what was logged.
+        #
+        # The command is run inside the module, by name. Called from a test, it can be another
+        # instance's, loaded by another test file: one with none of these stand-ins, which would
+        # sign in and publish for real.
+        function Invoke-Catalog {
+            param(
+                [object[]]$App = @(), [Parameter(Mandatory)][string]$Command, [hashtable]$Parameter = @{}, $Answer, [int]$Fail, [string]$FailBody,
+                [string]$Account = 'User', [string]$Token = (Get-Token @{ idtyp = 'user'; scp = 'AppCatalog.ReadWrite.All' })
+            )
+
+            $held = [pscustomobject]@{
+                Apps = $App; Answer = $Answer; Fail = $Fail; FailBody = $FailBody; Account = $Account; Token = $Token
+                Requests = [System.Collections.Generic.List[string]]::new()
+                Sent = [System.Collections.Generic.List[object]]::new()
+                Logged = [System.Collections.Generic.List[string]]::new()
+            }
+            InModuleScope LibreDevOpsHelpers.Copilot -Parameters @{ Held = $held; Command = $Command; Asked = $Parameter } {
+                $script:Catalog = $Held
+                Mock Write-LdoLog { $script:Catalog.Logged.Add("$Level $Message") }
+                Mock Get-AzContext { [pscustomobject]@{ Account = [pscustomobject]@{ Id = 'someone'; Type = $script:Catalog.Account } } }
+                Mock Get-LdoGraphToken { $script:Catalog.Token }
+                Mock Invoke-LdoGraphRequest {
+                    $catalog = $script:Catalog
+                    $asked = [uri]::UnescapeDataString($Uri)
+                    $verb = if ("$Method") { "$Method".ToUpperInvariant() } else { 'GET' }
+                    $catalog.Requests.Add("$verb $asked")
+                    if ($verb -ceq 'POST') {
+                        $catalog.Sent.Add([pscustomobject]@{ Uri = $asked; Body = $Body; ContentType = $ContentType; MaxRetries = $MaxRetries })
+                        if ($catalog.Fail) {
+                            $exception = [System.Exception]::new("HTTP $($catalog.Fail)")
+                            if ($catalog.Fail -gt 0) { $exception | Add-Member -NotePropertyName Response -NotePropertyValue ([pscustomobject]@{ StatusCode = $catalog.Fail }) }
+                            $record = [System.Management.Automation.ErrorRecord]::new($exception, 'http', 'NotSpecified', $null)
+                            if ($catalog.FailBody) { $record.ErrorDetails = [System.Management.Automation.ErrorDetails]::new($catalog.FailBody) }
+                            throw $record
+                        }
+                        if ($null -eq $catalog.Answer) { return '' }
+                        return (ConvertTo-Json -InputObject $catalog.Answer -Depth 10 | ConvertFrom-Json)
+                    }
+                    if ($asked -cnotmatch '/appCatalogs/teamsApps\?\$filter=(\w+) eq ''([^'']*)''&\$expand=appDefinitions\z') { throw "unexpected request $verb $asked" }
+                    $key, $value = $Matches[1], $Matches[2]
+                    $found = @($catalog.Apps | Where-Object { $_[$key] -eq $value })
+                    return (ConvertTo-Json -InputObject @{ value = $found } -Depth 10 | ConvertFrom-Json)
+                }
+
+                # Nothing is run unless the command is this module's, where the stand-ins are.
+                if (-not [object]::ReferenceEquals((Get-Command $Command).ScriptBlock.Module, $ExecutionContext.SessionState.Module)) {
+                    throw "$Command is not the one the stand-ins are for"
+                }
+                $wrote = @()
+                $stopped = $null
+                try { $wrote = @(& $Command @Asked -ErrorAction Continue 2>&1) }
+                catch { $stopped = $_.Exception }
+                [pscustomobject]@{
+                    Results = @($wrote | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] })
+                    Errors = @($wrote | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] })
+                    Stopped = $stopped; Requests = $Held.Requests.ToArray(); Sent = $Held.Sent.ToArray(); Logged = $Held.Logged.ToArray()
+                }
+            }
+        }
+
+        # The same, for Publish-LdoCopilotApp with these parameters.
+        function Invoke-Publish([hashtable]$Parameter, [hashtable]$With = @{}) {
+            return Invoke-Catalog @With -Command Publish-LdoCopilotApp -Parameter $Parameter
+        }
+
+        # What would change, each as "field: from -> to".
+        function Get-Change($Went) { foreach ($change in $Went.Results[0].Changes) { "$($change.Field): $($change.From) -> $($change.To)" } }
+    }
+
+    Context 'Get-LdoCopilotApp' {
+        It 'lists the organisation''s own apps, each with its versions oldest first' {
+            $went = Invoke-Catalog -App (Get-App '1.10.0 submitted', '1.2.0 published'), (Get-App -Id $OtherAppId -Method 'store') -Command Get-LdoCopilotApp
+            $went.Requests | Should -BeExactly "GET $Apps`?`$filter=distributionMethod eq 'organization'&`$expand=appDefinitions"
+            $went.Results | Should -HaveCount 1
+            $app = $went.Results[0]
+            $app.PSObject.Properties.Name | Should -BeExactly @('Name', 'Id', 'ManifestId', 'DistributionMethod', 'Version', 'State', 'Changed', 'Versions')
+            "$($app.Name) $($app.Id) $($app.ManifestId) $($app.DistributionMethod)" | Should -BeExactly "Helper $AppId $ManifestId organization"
+            "$($app.Version) $($app.State)" | Should -BeExactly '1.10.0 submitted'
+            $app.Changed | Should -Be ([datetime]::new(2026, 12, 1, 10, 0, 0, [System.DateTimeKind]::Utc))
+            $app.Changed.Kind | Should -Be 'Utc'
+            $app.Versions.Version | Should -BeExactly @('1.2.0', '1.10.0')
+            $app.Versions[0].PSObject.Properties.Name | Should -BeExactly @('Id', 'Version', 'State', 'ShortDescription', 'Changed')
+            $app.Versions[0].ShortDescription | Should -BeExactly 'Answers questions'
+            $went.Logged | Should -Contain 'INFO 1 app(s) in the catalog.'
+        }
+
+        It 'returns nothing for an empty catalog, and an app with no versions as it is' {
+            (Invoke-Catalog -Command Get-LdoCopilotApp).Results | Should -BeNullOrEmpty
+            $app = (Invoke-Catalog -App (Get-App) -Command Get-LdoCopilotApp).Results[0]
+            foreach ($name in 'Version', 'State', 'Changed') { $app.$name | Should -BeNullOrEmpty }
+            , $app.Versions | Should -BeOfType [object[]]
+            $app.Versions.Count | Should -Be 0
+        }
+
+        It 'gives one app by its catalog id, or else by the id in its manifest' {
+            $id = $AppId.ToUpperInvariant()
+            $went = Invoke-Catalog -App (Get-App '1.0.0 published') -Command Get-LdoCopilotApp -Parameter @{ Id = $id }
+            $went.Results[0].Id | Should -BeExactly $AppId
+            $went.Requests | Should -BeExactly "GET $Apps`?`$filter=id eq '$AppId'&`$expand=appDefinitions"
+            $id = $ManifestId
+            $went = Invoke-Catalog -App (Get-App '1.0.0 published') -Command Get-LdoCopilotApp -Parameter @{ Id = $id }
+            $went.Results[0].Id | Should -BeExactly $AppId
+            $went.Requests | Should -HaveCount 2
+        }
+
+        It 'refuses an id no app has, and one that more than one gives' {
+            $id = $OtherAppId
+            $went = Invoke-Catalog -App (Get-App) -Command Get-LdoCopilotApp -Parameter @{ Id = $id }
+            $went.Stopped.Message | Should -BeExactly "no app in the catalog has the id $OtherAppId (give the id Get-LdoCopilotApp shows, or the id in the package's manifest)"
+            $id = $ManifestId
+            $went = Invoke-Catalog -App (Get-App), (Get-App -Id $OtherAppId) -Command Get-LdoCopilotApp -Parameter @{ Id = $id }
+            $went.Stopped.Message | Should -BeExactly "2 apps in the catalog give the manifest id ${ManifestId}: $AppId, $OtherAppId (give the one meant by the id Get-LdoCopilotApp shows)"
+        }
+
+        It 'refuses what is not a GUID before anything is asked: <Id>' -ForEach @(
+            @{ Id = "x' or id ne '" }, @{ Id = '../apps' }, @{ Id = "aaaaaaaa-0000-0000-0000-000000000001`n" + 'x' }, @{ Id = ' ' }
+        ) {
+            $went = Invoke-Catalog -Command Get-LdoCopilotApp -Parameter @{ Id = $Id }
+            $went.Stopped.Message | Should -BeLike 'not an app id: *'
+            $went.Requests | Should -BeNullOrEmpty
+        }
+
+        It 'lists nothing for an id that is empty' {
+            $went = Invoke-Catalog -App (Get-App) -Command Get-LdoCopilotApp -Parameter @{ Id = '' }
+            $went.Stopped | Should -Not -BeNullOrEmpty
+            $went.Requests | Should -BeNullOrEmpty
+        }
+
+        It 'follows the pages, on Graph only' {
+            InModuleScope LibreDevOpsHelpers.Copilot {
+                Mock Write-LdoLog {}
+                $script:pages = [System.Collections.Generic.Queue[string]]::new()
+                Mock Invoke-LdoGraphRequest { $script:pages.Dequeue() | ConvertFrom-Json }
+                $script:pages.Enqueue('{"value": [{"id": "1"}, 3], "@odata.nextLink": "https://graph.microsoft.com/v1.0/next"}')
+                $script:pages.Enqueue('{"value": [{"id": "2"}]}')
+                (Get-LdoCopilotApp).Id | Should -BeExactly @('1', '2')
+                Should -Invoke Invoke-LdoGraphRequest -Times 1 -Exactly -ParameterFilter { $Uri -ceq 'https://graph.microsoft.com/v1.0/next' }
+
+                foreach ($link in 'https://graph.microsoft.com.example.com/next', 'http://graph.microsoft.com/next', 'https://graph.microsoft.com@example.com/') {
+                    $script:pages.Enqueue('{"value": [], "@odata.nextLink": "' + $link + '"}')
+                    { Get-LdoCopilotApp } | Should -Throw '*refusing to send a token*'
+                }
+                $script:pages.Enqueue('{"id": "x"}')
+                { Get-LdoCopilotApp } | Should -Throw '*has no ''value'' array*'
+            }
+        }
+
+        It 'says what reading needs when Graph refuses' {
+            InModuleScope LibreDevOpsHelpers.Copilot {
+                Mock Write-LdoLog {}
+                Mock Invoke-LdoGraphRequest {
+                    $exception = [System.Exception]::new('HTTP 403')
+                    $exception | Add-Member -NotePropertyName Response -NotePropertyValue ([pscustomobject]@{ StatusCode = 403 })
+                    throw $exception
+                }
+                { Get-LdoCopilotApp } | Should -Throw 'HTTP 403'
+                Should -Invoke Write-LdoLog -Times 1 -Exactly -ParameterFilter { $Level -eq 'ERROR' -and $Message -clike 'reading the app catalog needs AppCatalog.Read.All*' }
+            }
+        }
+
+        It 'compares versions as numbers: <One> and <Other>' -ForEach @(
+            @{ One = '1.2.0'; Other = '1.10.0'; Order = -1 }
+            @{ One = ' 10.0 '; Other = '9.9'; Order = 1 }
+            @{ One = '1.2'; Other = '1.2.0'; Order = -1 }
+            @{ One = '1.0.0'; Other = '1.0.0'; Order = 0 }
+            @{ One = '1.0.0-beta'; Other = '0.1'; Order = -1 }
+            @{ One = '1..0'; Other = ''; Order = 0 }
+            @{ One = '1.99999999999999999999'; Other = '1.100000000000000000000'; Order = -1 }
+        ) {
+            InModuleScope LibreDevOpsHelpers.Copilot -Parameters @{ One = $One; Other = $Other; Order = $Order } {
+                [Math]::Sign([LdoCopilotCatalog]::Compare($One, $Other)) | Should -Be $Order
+                [Math]::Sign([LdoCopilotCatalog]::Compare($Other, $One)) | Should -Be (0 - $Order)
+            }
+        }
+    }
+
+    Context 'reading a package to publish' {
+        It 'refuses <Name>' -ForEach @(
+            @{ Name = 'no manifest at the root'; Files = @{ 'folder/manifest.json' = '{}' }; Said = '* has no manifest.json at its root (an app package holds manifest.json beside its icons, in no folder)' }
+            @{ Name = 'what is not JSON'; Files = @{ 'manifest.json' = '{nope' }; Said = '*: manifest.json is not JSON: * at line 1, column 2' }
+            @{ Name = 'two documents'; Files = @{ 'manifest.json' = "{}`n{}" }; Said = '*: manifest.json is not JSON: it holds more than one document' }
+            @{ Name = 'what is not UTF-8'; Files = @{ 'manifest.json' = [byte[]]@(0x7B, 0xFF) }; Said = '*: manifest.json is not JSON: it is not UTF-8 text' }
+            @{ Name = 'what is not an object'; Files = @{ 'manifest.json' = '[]' }; Said = '*: manifest.json is not a JSON object' }
+            @{ Name = 'an id that is not a GUID'; Files = @{ 'manifest.json' = '{"id": "x", "version": "1.0.0"}' }; Said = '*: the manifest''s id is not a GUID: ''x'' (every app in a catalog has a GUID of its own as its id)' }
+            @{ Name = 'no id'; Files = @{ 'manifest.json' = '{"version": "1.0.0"}' }; Said = '*: the manifest''s id is not a GUID: '''' (*' }
+            @{ Name = 'no version'; Files = @{ 'manifest.json' = '{"id": "bbbbbbbb-0000-0000-0000-000000000001", "version": " "}' }; Said = '*: the manifest gives the app no version' }
+        ) {
+            $went = Invoke-Publish @{ Path = New-Zip $Files; Write = $true }
+            $went.Stopped.Message | Should -BeLikeExactly $Said
+            $went.Requests | Should -BeNullOrEmpty
+        }
+
+        It 'refuses a file that is not a zip, a folder, and one that is not there' {
+            $folder = New-Folder @{ 'notes.zip' = 'not a zip' }
+            (Invoke-Publish @{ Path = Join-Path $folder 'notes.zip' }).Stopped.Message | Should -BeExactly "$(Join-Path $folder 'notes.zip') is not a zip (give the app package's .zip)"
+            (Invoke-Publish @{ Path = $folder }).Stopped.Message | Should -BeExactly "$folder is a folder (give the app package's .zip)"
+            (Invoke-Publish @{ Path = Join-Path $folder 'missing.zip' }).Stopped.Message | Should -BeExactly "$(Join-Path $folder 'missing.zip') does not exist (give the app package's .zip)"
+        }
+
+        It 'reads a manifest with a byte order mark, and names an app with no short name by its id' {
+            $text = '{"id": " ' + $ManifestId + ' ", "version": "1.0.0"}'
+            $path = New-Zip @{ 'manifest.json' = [byte[]](@(0xEF, 0xBB, 0xBF) + [System.Text.Encoding]::UTF8.GetBytes($text)) }
+            InModuleScope LibreDevOpsHelpers.Copilot -Parameters @{ Path = $path; Id = $ManifestId } {
+                $package = Read-LdoCopilotAppPackage -Shown $Path -Real $Path
+                "$($package.AppId) $($package.Version) $($package.Name)" | Should -BeExactly "$Id 1.0.0 $Id"
+                $package.Content.Length | Should -Be ([System.IO.FileInfo]::new($Path).Length)
+            }
+        }
+
+        It 'refuses a package the offline check fails, naming the first few' {
+            $manifest = Get-AppManifest
+            $manifest.developer = @{ name = 'x'; websiteUrl = 'http://a'; privacyUrl = 'http://a'; termsOfUseUrl = 'http://a' }
+            $path = New-Package -Change @{ 'color.png' = $null; 'outline.png' = $null }
+            $went = Invoke-Publish @{ Path = $path; Write = $true }
+            $went.Stopped.Message | Should -BeLikeExactly "$path fails 2 check(s): $path!manifest.json `$.icons.color: *; $path!manifest.json `$.icons.outline: * (see them all with Test-LdoCopilotPackage -Path '$path')"
+            $path = New-Zip (Get-PackageFile @{ 'manifest.json' = $manifest; 'color.png' = $null; 'outline.png' = $null })
+            $went = Invoke-Publish @{ Path = $path; Write = $true }
+            $went.Stopped.Message | Should -BeLikeExactly "$path fails 5 check(s): *; and 2 more (see them all with *"
+            $went.Requests | Should -BeNullOrEmpty
+        }
+    }
+
+    Context 'who is signed in' {
+        It 'refuses an application by its Az context: <_>' -ForEach @('ServicePrincipal', 'ManagedService', 'ClientAssertion') {
+            # Before the package is even looked at.
+            $went = Invoke-Publish @{ Path = 'missing.zip'; Write = $true } -With @{ Account = $_ }
+            $went.Stopped.Message | Should -BeExactly "Azure PowerShell is signed in as an application ($_) (Graph publishes an app only for a signed-in user, and has no application permission for it: sign in as a person with Connect-AzAccount)"
+            $went.Requests | Should -BeNullOrEmpty
+        }
+
+        It 'refuses an application by its Graph token: <Claims>' -ForEach @(
+            @{ Claims = @{ idtyp = 'app'; roles = @('AppCatalog.ReadWrite.All') } }
+            @{ Claims = @{ roles = @('AppCatalog.ReadWrite.All') } }
+        ) {
+            $went = Invoke-Publish @{ Path = New-Package; Write = $true } -With @{ Account = 'AccessToken'; Token = Get-Token $Claims }
+            $went.Stopped.Message | Should -BeLikeExactly 'Azure PowerShell is signed in as an application (Graph publishes an app only for a signed-in user, *'
+            $went.Requests | Should -BeNullOrEmpty
+        }
+
+        It 'reads whose a token is: <Kind>' -ForEach @(
+            @{ Claims = @{ idtyp = 'user' }; Kind = 'user' }
+            @{ Claims = @{ scp = 'User.Read'; roles = @('x'); name = "Zo$([char]0xEB) ???>>>" }; Kind = 'user' }
+            @{ Claims = @{ idtyp = ''; scp = ''; roles = @() }; Kind = 'unknown' }
+            @{ Claims = @{ roles = @('x') }; Kind = 'app' }
+        ) {
+            InModuleScope LibreDevOpsHelpers.Copilot -Parameters @{ Token = Get-Token $Claims; Kind = $Kind } {
+                [LdoCopilotCatalog]::IdentityOf($Token) | Should -BeExactly $Kind
+                [LdoCopilotCatalog]::IdentityOf('opaque') | Should -BeExactly 'unknown'
+                [LdoCopilotCatalog]::IdentityOf('a.!!.c') | Should -BeExactly 'unknown'
+                [LdoCopilotCatalog]::IdentityOf('a.WzFd.c') | Should -BeExactly 'unknown'
+            }
+        }
+
+        It 'shows the token to nobody' {
+            $token = Get-Token @{ idtyp = 'user'; scp = 'AppCatalog.Submit' }
+            foreach ($with in @{ Fail = 403 }, @{ Fail = -1 }, @{ Answer = @{ error = @{ message = 'No' } } }, @{}) {
+                $went = Invoke-Publish @{ Path = New-Package; Write = $true } -With ($with + @{ Token = $token })
+                $said = $went | Out-String -Width 4096
+                $said += "$($went.Logged) $($went.Errors) $($went.Results | ConvertTo-Json -Depth 5) $($went.Requests)"
+                $said | Should -Not -BeLike "*$($token.Split('.')[1])*"
+            }
+        }
+    }
+
+    Context 'Publish-LdoCopilotApp' {
+        It 'only says what it would publish without -Write' {
+            $went = Invoke-Publish @{ Path = New-Package }
+            $went.Results | Should -HaveCount 1
+            $went.Results[0].PSObject.Properties.Name | Should -BeExactly @('App', 'Package', 'Result', 'Changes')
+            "$($went.Results[0].App) $($went.Results[0].Package) $($went.Results[0].Result)" | Should -BeExactly 'Helper appPackage.zip to change'
+            Get-Change $went | Should -BeExactly @('version:  -> 1.1.0', 'state:  -> published')
+            $went.Requests | Should -BeExactly "GET $Apps`?`$filter=externalId eq '$ManifestId'&`$expand=appDefinitions"
+            $went.Logged | Should -Contain 'INFO 1 app(s) to change, 0 as asked already (-Write makes the changes).'
+        }
+
+        It 'sends the zip as it is, once, with -Write' {
+            $path = New-Package
+            $went = Invoke-Publish @{ Path = $path; Write = $true; MaxRetries = 7 } -With @{ Answer = @{ id = $AppId; externalId = $ManifestId } }
+            $went.Results[0].Result | Should -BeExactly 'changed'
+            $went.Errors | Should -BeNullOrEmpty
+            $went.Sent | Should -HaveCount 1
+            $sent = $went.Sent[0]
+            "$($sent.Uri) $($sent.ContentType) $($sent.MaxRetries)" | Should -BeExactly "$Apps application/zip 1"
+            , $sent.Body | Should -BeOfType [byte[]]
+            [Convert]::ToBase64String($sent.Body) | Should -BeExactly ([Convert]::ToBase64String([System.IO.File]::ReadAllBytes($path)))
+            $went.Logged | Should -Contain 'INFO Changed 1 app(s); 0 as asked already.'
+        }
+
+        It 'submits a package for review' {
+            $went = Invoke-Publish @{ Path = New-Package; Review = $true; Write = $true }
+            $went.Results[0].Result | Should -BeExactly 'submitted for review'
+            Get-Change $went | Should -BeExactly @('version:  -> 1.1.0', 'state:  -> submitted')
+            $went.Sent.Uri | Should -BeExactly "$Apps`?requiresReview=true"
+            $went.Logged | Should -Contain 'INFO 1 app(s) submitted for review.'
+        }
+
+        It 'does not publish an app the catalog holds already' {
+            $went = Invoke-Publish @{ Path = New-Package; Write = $true } -With @{ App = Get-App '1.0.0 published' }
+            $went.Results[0].Result | Should -BeExactly "in the catalog already as $AppId (a new version goes with -Update $AppId)"
+            $went.Results[0].Changes.Count | Should -Be 0
+            $went.Sent | Should -BeNullOrEmpty
+            $went.Logged | Should -Contain "WARN App Helper was in the catalog already as $AppId (a new version goes with -Update $AppId): left alone."
+        }
+
+        It 'does not send a version the catalog refuses: <Version>' -ForEach @(
+            @{ Version = '0.9.0'; Said = 'given the version 0.9.0, and the catalog takes none starting with 0' }
+            @{ Version = '1.0.0-beta'; Said = 'given the version ''1.0.0-beta'', and the catalog takes only numbers separated by dots, such as 1.2.0' }
+        ) {
+            InModuleScope LibreDevOpsHelpers.Copilot -Parameters @{ Version = $Version; Said = $Said } {
+                $plan = Get-LdoCopilotPublishPlan -Package ([pscustomobject]@{ AppId = 'x'; Version = $Version })
+                $plan.Problem | Should -BeExactly $Said
+                $plan.Changes.Count | Should -Be 0
+            }
+        }
+
+        It 'publishes a new version of an app: <Held>, review <Review>' -ForEach @(
+            @{ Held = @('1.0.0 published'); Review = $false; Change = @('version: 1.0.0 -> 1.1.0') }
+            @{ Held = @('1.0.0 published', '1.0.1 rejected'); Review = $true; Change = @('version: 1.0.1 -> 1.1.0', 'state: rejected -> submitted') }
+            @{ Held = @(); Review = $false; Change = @('version:  -> 1.1.0', 'state:  -> published') }
+        ) {
+            foreach ($id in $AppId, $ManifestId) {
+                $went = Invoke-Publish @{ Path = New-Package; Update = $id; Review = $Review; Write = $true } -With @{ App = Get-App $Held }
+                Get-Change $went | Should -BeExactly $Change
+                $went.Sent.Uri | Should -BeExactly "$Apps/$AppId/appDefinitions$(if ($Review) { '?requiresReview=true' })"
+                $went.Results[0].Result | Should -BeExactly $(if ($Review) { 'submitted for review' } else { 'changed' })
+            }
+        }
+
+        It 'leaves a version the app has as asked: <State>, review <Review>' -ForEach @(
+            @{ State = 'published'; Review = $false }, @{ State = 'published'; Review = $true }, @{ State = 'submitted'; Review = $true }
+        ) {
+            $went = Invoke-Publish @{ Path = New-Package; Update = $AppId; Review = $Review; Write = $true } -With @{ App = Get-App '1.0.0 published', "1.1.0 $State" }
+            $went.Results[0].Result | Should -BeExactly 'as asked already'
+            $went.Sent | Should -BeNullOrEmpty
+            $went.Logged | Should -Contain 'INFO Changed 0 app(s); 1 as asked already.'
+        }
+
+        It 'leaves alone a version that cannot be published: <Said>' -ForEach @(
+            @{ App = @{ Version = '1.1.0 submitted' }; Said = 'waiting for review of version 1.1.0 already' }
+            @{ App = @{ Version = '1.1.0 rejected' }; Said = 'rejected at version 1.1.0 (a later version can be published)' }
+            @{ App = @{ Version = '1.1.0' }; Said = 'at version 1.1.0 in the catalog already (state unknown)' }
+            @{ App = @{ Version = '1.2.0 published', '1.0.0 published' }; Said = 'at version 1.2.0 in the catalog already, later than the package''s 1.1.0' }
+            @{ App = @{ Method = 'store' }; Said = 'a store app, which only its publisher updates' }
+            @{ App = @{ Method = '' }; Said = 'a store app, which only its publisher updates' }
+            @{ App = @{ External = 'cccccccc-0000-0000-0000-000000000001' }; Said = 'published from another manifest: the app''s manifest id is cccccccc-0000-0000-0000-000000000001, the package''s bbbbbbbb-0000-0000-0000-000000000001' }
+        ) {
+            $went = Invoke-Publish @{ Path = New-Package; Update = $AppId; Write = $true } -With @{ App = Get-App @App }
+            $went.Results[0].Result | Should -BeExactly $Said
+            $went.Sent | Should -BeNullOrEmpty
+        }
+
+        It 'takes the manifest''s id in any capitals' {
+            $went = Invoke-Publish @{ Path = New-Package -Id $ManifestId.ToUpperInvariant(); Update = $AppId } -With @{ App = Get-App '1.0.0 published' }
+            $went.Results[0].Result | Should -BeExactly 'to change'
+        }
+
+        It 'does not take an empty -Update for a new app' {
+            $went = Invoke-Publish @{ Path = New-Package; Update = ''; Write = $true }
+            $went.Stopped | Should -Not -BeNullOrEmpty
+            $went.Requests | Should -BeNullOrEmpty
+        }
+
+        It 'reads a refusal in an answer that says it went well' {
+            $refused = @{
+                error = @{
+                    code = 'BadRequest'; message = 'Bad request'
+                    innerError = @{
+                        code = 'UnableToParseTeamsAppManifest'
+                        details = @(
+                            @{ code = 'VersionHasMajorLessThan1'; message = 'App version shouldn''t start with ''0'''; target = 'version' }
+                            @{ message = 'Short name is too long'; target = 'name.short' }
+                        )
+                    }
+                }
+            }
+            $went = Invoke-Publish @{ Path = New-Package; Write = $true } -With @{ Answer = $refused }
+            $went.Results[0].Result | Should -BeExactly 'failed'
+            $went.Errors | Should -HaveCount 1
+            $went.Errors[0].Exception.Reason | Should -BeExactly 'App catalog (Microsoft Graph): version: App version shouldn''t start with ''0'' (VersionHasMajorLessThan1); name.short: Short name is too long'
+            $went.Errors[0].Exception.Hint | Should -BeLikeExactly '*1.0.0 or later*'
+            $went = Invoke-Publish @{ Path = New-Package; Write = $true } -With @{ Answer = @{ error = @{ message = 'No' } } }
+            $went.Errors[0].Exception.Message | Should -BeExactly 'App catalog (Microsoft Graph): No'
+            $went = Invoke-Publish @{ Path = New-Package; Write = $true } -With @{ Answer = @{ error = @{} } }
+            $went.Errors[0].Exception.Message | Should -BeExactly 'App catalog (Microsoft Graph): the package was refused'
+        }
+
+        It 'sends once when it fails, and says what to do: <Fail>' -ForEach @(
+            @{ Fail = 403; Said = 'publishing needs a delegated Graph token with AppCatalog.ReadWrite.All*' }
+            @{ Fail = 503; Said = 'it was not sent again, in case it was taken: look before repeating it*' }
+            @{ Fail = -1; Said = 'it was not sent again, in case it was taken: look before repeating it*' }
+            @{ Fail = 400; Body = '{"error": {"code": "VersionContainsOnlyNumbersDotSeparated"}}'; Said = 'the catalog takes versions of numbers separated by dots only*' }
+            @{ Fail = 409; Body = '{"error": {"code": "Conflict"}}'; Said = $null }
+        ) {
+            $went = Invoke-Publish @{ Path = New-Package; Write = $true } -With @{ Fail = $Fail; FailBody = $Body }
+            $went.Results[0].Result | Should -BeExactly 'failed'
+            $went.Errors | Should -HaveCount 1
+            $went.Sent | Should -HaveCount 1
+            $told = @($went.Logged | Where-Object { $_ -clike 'ERROR *' })
+            if ($Said) { $told | Should -BeLikeExactly "ERROR $Said" } else { $told | Should -BeNullOrEmpty }
+        }
+
+        It 'stops at a check that refuses even under -ErrorAction SilentlyContinue' {
+            # Pester runs every test inside a try, where a bare throw always stops. This runs in a
+            # runspace of its own, where nothing is above the call.
+            $manifest = Join-Path $PSScriptRoot '..' 'LibreDevOpsHelpers' 'LibreDevOpsHelpers.psd1'
+            $shell = [powershell]::Create()
+            try {
+                $null = $shell.AddScript({
+                        param($manifest, $good, $bad)
+                        Import-Module $manifest -Force
+                        $global:Asked = 0
+                        $module = @(Get-Module -All -Name LibreDevOpsHelpers.Copilot)[0]
+                        & $module {
+                            function script:Invoke-LdoGraphRequest { $global:Asked++; [pscustomobject]@{ value = @() } }
+                            function script:Get-LdoGraphToken { 'opaque' }
+                            function script:Get-AzContext { }
+                            function script:Write-LdoLog { }
+                        }
+                        # Nothing is run unless the stand-in is what the module would call.
+                        if (-not (& $module { (Get-Command Invoke-LdoGraphRequest).ScriptBlock.ToString() -clike '*Asked*' })) { return [pscustomobject]@{ StandIn = $false } }
+                        $returned = @(Publish-LdoCopilotApp -Path $bad -Write -ErrorAction SilentlyContinue)
+                        $refused = $global:Asked
+                        $fine = @(Publish-LdoCopilotApp -Path $good -Write -ErrorAction SilentlyContinue)
+                        [pscustomobject]@{ StandIn = $true; Returned = $returned.Count; Refused = $refused; Fine = $fine[0].Result; Asked = $global:Asked }
+                    }).AddArgument($manifest).AddArgument((New-Package)).AddArgument((New-Package -Change @{ 'color.png' = $null }))
+                $found = @($shell.Invoke())[0]
+                $found.StandIn | Should -BeTrue
+                $found.Returned | Should -Be 0
+                $found.Refused | Should -Be 0
+                # The stand-in is in place: a package that is not refused is looked for, then sent.
+                $found.Fine | Should -BeExactly 'changed'
+                $found.Asked | Should -Be 2
+            }
+            finally { $shell.Dispose() }
+        }
     }
 }

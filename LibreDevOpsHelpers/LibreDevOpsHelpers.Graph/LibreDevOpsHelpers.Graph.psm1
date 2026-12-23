@@ -340,8 +340,8 @@ function Invoke-LdoGraphRequest {
         The HTTP method. Defaults to Get.
 
     .PARAMETER Body
-        Optional request body. A string is sent as-is; any other object is converted to
-        JSON.
+        Optional request body. A string is sent as-is, and so are bytes ([byte[]], such as a
+        file's); any other object is converted to JSON.
 
     .PARAMETER Headers
         Optional additional headers, merged over the Authorization header.
@@ -399,7 +399,8 @@ function Invoke-LdoGraphRequest {
             ErrorAction = 'Stop'
         }
         if ($null -ne $Body) {
-            $params['Body'] = if ($Body -is [string]) { $Body } else { $Body | ConvertTo-Json -Depth 10 }
+            if ($Body -is [string] -or $Body -is [byte[]]) { $params['Body'] = $Body }
+            else { $params['Body'] = $Body | ConvertTo-Json -Depth 10 }
             $params['ContentType'] = $ContentType
         }
 

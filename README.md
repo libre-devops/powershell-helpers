@@ -332,14 +332,22 @@ Test-LdoDetectionRule -Path ./rules, ./hunts -ActionTypePath ./action-types.json
 ```
 
 ### Copilot
-Copilot agents, checked offline: Microsoft 365 Copilot app packages, agent skills, Security Copilot
-manifests and Security Store packages. The twin of the ldo CLI's `ldo copilot validate`: the same
-findings, in the same words.
+Copilot agents: Microsoft 365 Copilot app packages, agent skills, Security Copilot manifests and
+Security Store packages, checked offline, and the organisation's app catalog. The twin of the ldo
+CLI's `ldo copilot validate` (the same findings, in the same words) and `ldo copilot apps`.
 - `Test-LdoCopilotPackage` takes folders, zips and files, and checks each as what it turns out to
   be. A folder that is no package itself is searched for them, so a repository of agents is checked
   in one run. Each finding is a `FAIL`, `WARN` or `INFO` with its file, its JSON path and a rule
   such as `manifest-version`. `-Store` adds Marketplace policy 1140.9 and the Security Store's
   review; `-Quiet` answers whether anything failed, and `-Strict` counts a warning too.
+- `Get-LdoCopilotApp` lists the organisation's own apps in the catalog, each with its latest version,
+  its state (published, submitted for review, or rejected), its two ids and every version. `-Id`
+  gives one app, by its catalog id or the id in its manifest.
+- `Publish-LdoCopilotApp` publishes an app package, `-Update` a new version of an app, and `-Review`
+  submits it for an administrator to review instead. It only says what it would publish unless given
+  `-Write`. The package is checked offline first, and one that fails is refused; an app, or a version
+  of it, that the catalog holds already is left alone, so a second run publishes nothing; and the
+  package is sent once, never again after a failure.
 
 An app package is checked against Microsoft's schemas for the versions it declares (app manifest
 1.19 to 1.31, declarative agent 1.6 to 1.9, API plugin 2.1 to 2.4), which come with the module, and
@@ -351,7 +359,17 @@ Test-LdoCopilotPackage -Path ./agents | Where-Object Level -NE INFO | Format-Lis
 
 # Stop a build when an agent would be refused as it is.
 if (-not (Test-LdoCopilotPackage -Path ./dist/agent.zip -Store -Quiet)) { throw 'the agent is not ready' }
+
+Publish-LdoCopilotApp -Path ./dist/agent.zip           # says what it would publish
+Publish-LdoCopilotApp -Path ./dist/agent.zip -Write    # and now publishes it
 ```
+
+Reading the catalog needs `AppCatalog.Read.All` on the Graph token. Publishing needs
+`AppCatalog.ReadWrite.All` (`AppCatalog.Submit` is enough for `-Review`), and a new version of an app
+also needs the Teams Service Administrator role or higher. Graph publishes an app only for a
+signed-in user, so a service principal or a managed identity is refused. Azure PowerShell's own
+token carries none of these unless an administrator has consented to them for Azure PowerShell. An
+app just published can take a day or two to be listed.
 
 ### LogicApps
 Consumption Logic App workflow tooling. The offline half checks a definition against the contract
