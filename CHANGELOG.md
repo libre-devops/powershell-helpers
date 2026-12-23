@@ -26,6 +26,12 @@ All notable changes to LibreDevOpsHelpers are recorded here.
   administrator to review. Graph publishes only for a signed-in user, so a service principal or a
   managed identity is refused.
 - `Invoke-LdoGraphRequest` sends a `[byte[]]` body as it is, such as a zip's. It was turned into JSON.
+- `Get-LdoPimRole`, `Enable-LdoPimRole` and `Disable-LdoPimRole`, the twins of `ldo pim`: the Entra
+  roles, Azure roles and groups that whoever is signed in is eligible for in Privileged Identity
+  Management, what each one's settings ask, and activating or deactivating them. Nothing is sent
+  unless given `-Write`. Every role is read before any request is sent, one already as asked or
+  waiting for approval is left alone, one run sends 20 requests at most unless `-MaxChanges`
+  raises it, and each is sent once.
 
 ### Changed
 - `Get-LdoDefenderPlan` without a name returns one object per plan. It returned a single object with

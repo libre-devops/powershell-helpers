@@ -160,6 +160,35 @@ Resilient Microsoft Graph and Azure REST helpers.
 - `Invoke-LdoWithRetry`, `Invoke-LdoGraphRequest`, `Get-LdoGraphToken`, `Clear-LdoGraphTokenCache`,
   `Get-LdoGraphErrorDetail`
 
+### Pim
+Privileged Identity Management for whoever is signed in, and nobody else: Entra roles by name,
+Azure roles with `-Scope`, groups with `-Group` (and `-Owner`). Each is the twin of an `ldo pim`
+command and plans the same requests.
+- `Get-LdoPimRole` lists the roles you can activate, hold now or are waiting on. With roles named
+  it gives each one's settings too: how long it may be active, and whether it asks for MFA, a
+  justification, a ticket or approval.
+- `Enable-LdoPimRole` activates roles and `Disable-LdoPimRole` ends what was activated. Both only
+  say what they would change unless given `-Write`. Every role is read before any request is sent,
+  a role already as asked or waiting for approval is left alone, one run sends 20 requests at most
+  unless `-MaxChanges` raises it, and each is sent once.
+
+```powershell
+Get-LdoPimRole                                                    # yours, in all three areas
+Enable-LdoPimRole 'Global Reader' -Reason 'Reviewing sign-ins'           # says what it would ask for
+Enable-LdoPimRole 'Global Reader' -Reason 'Reviewing sign-ins' -Write    # and now asks
+Enable-LdoPimRole Owner -Scope /subscriptions/00000000-0000-0000-0000-000000000000 -Reason 'Change 123' -Duration 2h -Write
+Disable-LdoPimRole 'Global Reader' -Write
+```
+
+Azure roles use the Azure CLI's sign-in. Entra roles and groups use the Az context's Graph token,
+which must be a person's and carry the PIM permissions listed in `Get-Help Enable-LdoPimRole -Full`.
+Azure PowerShell's own sign-in may not have them. If so, get a token as yourself through an app
+registration that has, and hand it over:
+
+```powershell
+Connect-AzAccount -AccountId alice@contoso.example -AccessToken $armToken -MicrosoftGraphAccessToken $graphToken
+```
+
 ### AzurePowerShell
 Az PowerShell authentication.
 - `Connect-LdoAzurePowerShell`, `Connect-LdoAzurePowerShellClientSecret`,
