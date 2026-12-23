@@ -321,6 +321,14 @@ Describe 'Finding what to check' {
         )
     }
 
+    It 'passes over a link to a file that has gone, and says so of a zip' -Skip:$IsWindows {
+        $folder = New-Folder @{ 'agent.yaml' = Get-SecurityManifest }
+        foreach ($name in 'gone.json', 'gone.yaml') { $null = New-Item -ItemType SymbolicLink -Path (Join-Path $folder $name) -Target (Join-Path $folder 'nowhere') }
+        Get-Kind $folder | Should -BeExactly "Security Copilot manifest | $folder | agent.yaml"
+        $null = New-Item -ItemType SymbolicLink -Path (Join-Path $folder 'gone.zip') -Target (Join-Path $folder 'nowhere')
+        Get-ThrownMessage { Get-Kind $folder } | Should -BeLike '*gone.zip cannot be read as a zip*'
+    }
+
     It 'searches a folder only so deep' {
         $folder = New-Folder @{ '1/2/3/4/5/6/SKILL.md' = Get-SkillText; '1/2/3/4/5/6/7/SKILL.md' = Get-SkillText }
         Get-Kind $folder | Should -HaveCount 1
@@ -641,6 +649,17 @@ Describe 'Microsoft 365 Copilot app packages' {
             'FAIL missing-file $.actions[1].file'
         )
         Get-PackageFound @{ 'declarativeAgent.json' = $agent; 'plugin.json' = '['; 'gone.json' = '{"schema_version": "v2.4"}' } | Should -Contain 'FAIL parse'
+    }
+
+    It 'fails a file named by an address that cannot be one' {
+        $plugin = Get-Plugin
+        $plugin.runtimes[0].spec = @{ url = 'https://[odd' }
+        $agent = Get-Agent
+        $agent.actions = @(@{ id = 'hunts'; file = 'plugin.json' })
+        Get-PackageFound @{ 'declarativeAgent.json' = $agent; 'plugin.json' = $plugin } | Should -Contain 'FAIL missing-file $.runtimes[0].spec.url'
+        $manifest = Get-AppManifest
+        $manifest.localizationInfo = @{ defaultLanguageTag = 'en-gb'; defaultLanguageFile = 'https://[odd' }
+        Get-PackageFound @{ 'manifest.json' = $manifest } | Should -Contain 'FAIL missing-file'
     }
 
     It 'checks an agent''s skills' {

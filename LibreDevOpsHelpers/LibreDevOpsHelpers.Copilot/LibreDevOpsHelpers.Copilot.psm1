@@ -362,7 +362,9 @@ class LdoCopilotPackages {
     # is unknown too, and is not read as data, which takes a while.
     static [string] DataKind([string]$name, [string]$real, [string]$word) {
         if ([System.IO.FileInfo]::new($real).Length -gt [LdoCopilotPackages]::MaxFile) { return 'unknown' }
-        $text = [LdoCopilotPackages]::Decoded([System.IO.File]::ReadAllBytes($real))
+        # A link to a file that has gone, say, or one that may not be read.
+        try { $data = [System.IO.File]::ReadAllBytes($real) } catch { return 'unknown' }
+        $text = [LdoCopilotPackages]::Decoded($data)
         if ($null -eq $text -or -not $text.Contains($word)) { return 'unknown' }
         try { return [LdoCopilotPackages]::KindOf([LdoCopilotPackages]::Load($name, $text)) }
         catch [LdoCopilotError] { return 'unknown' }
@@ -1811,9 +1813,14 @@ class LdoCopilotPackage {
     }
 
     [void] PluginFile([string]$member, [object]$reference, [object[]]$where, [LdoCopilotFile]$file) {
-        # An address, or a path that leaves the package, is not a file of it.
-        if ($reference -isnot [string] -or -not [LdoCopilotPackages]::Resolve($member, $reference)) { return }
+        if ($reference -isnot [string] -or [LdoCopilotPackage]::IsElsewhere($member, $reference)) { return }
         if (-not $this.Find($member, $reference)) { $file.Fail($where, 'missing-file', "$reference is not in the package") }
+    }
+
+    # Whether what a file names is no file of the package: an address, or a path that leaves it. An
+    # address that cannot be one, as https://[example, is a file that is missing.
+    static [bool] IsElsewhere([string]$from, [string]$reference) {
+        return -not [LdoCopilotPackages]::Resolve($from, $reference) -and -not [LdoCopilotAddress]::new($reference).Odd
     }
 
     # Check each skill folder that a file's key lists, and give how many files each has.
@@ -1860,7 +1867,7 @@ class LdoCopilotPackage {
             $references.Add([LdoCopilotText]::Of($language, 'file'))
         }
         foreach ($reference in $references) {
-            if ($reference -isnot [string] -or -not [LdoCopilotPackages]::Resolve('manifest.json', $reference)) { continue }
+            if ($reference -isnot [string] -or [LdoCopilotPackage]::IsElsewhere('manifest.json', $reference)) { continue }
             if (-not $this.Find('manifest.json', $reference)) { $file.Fail(@(), 'missing-file', "$reference is named and is not in the package") }
         }
     }
