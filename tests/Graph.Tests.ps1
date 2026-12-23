@@ -142,6 +142,15 @@ Describe 'Invoke-LdoGraphRequest' {
             $script:asked.ContentType | Should -BeExactly $Type
         }
     }
+
+    It 'keeps the web cmdlet''s debug output, which holds the token, off' {
+        InModuleScope LibreDevOpsHelpers.Graph {
+            Mock Get-LdoGraphToken { 'secret-tok' }
+            Mock Invoke-RestMethod { }
+            Invoke-LdoGraphRequest -Uri 'https://api.test/x' -Debug
+            Should -Invoke Invoke-RestMethod -Times 1 -Exactly -ParameterFilter { $PesterBoundParameters.ContainsKey('Debug') -and -not $PesterBoundParameters['Debug'] }
+        }
+    }
 }
 
 Describe 'Get-LdoGraphToken and Clear-LdoGraphTokenCache' {
@@ -247,18 +256,6 @@ Describe 'Get-LdoGraphToken and Clear-LdoGraphTokenCache' {
             $script:ctxTenant = 'tenant-b'
             Get-LdoGraphToken -Resource 'https://ctx.test' | Should -Be 'tok-tenant-b'
             Should -Invoke Get-AzAccessToken -Times 2 -Exactly
-        }
-    }
-}
-
-Describe 'Invoke-LdoGraphRequest' {
-
-    It 'keeps the web cmdlet''s debug output, which holds the token, off' {
-        InModuleScope LibreDevOpsHelpers.Graph {
-            Mock Get-LdoGraphToken { 'secret-tok' }
-            Mock Invoke-RestMethod { }
-            Invoke-LdoGraphRequest -Uri 'https://api.test/x' -Debug
-            Should -Invoke Invoke-RestMethod -Times 1 -Exactly -ParameterFilter { $PesterBoundParameters.ContainsKey('Debug') -and -not $PesterBoundParameters['Debug'] }
         }
     }
 }

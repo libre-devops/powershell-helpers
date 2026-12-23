@@ -613,6 +613,7 @@ Describe 'Microsoft 365 Copilot app packages' {
             'WARN agent-capability $.capabilities[2]'
             'FAIL agent-web-search $.capabilities[1].sites[0].url'
             'FAIL agent-web-search $.capabilities[1].sites[1].url'
+            'FAIL agent-web-search $.capabilities[1].sites[2].url'
             'INFO agent-licence $.capabilities'
         )
     }

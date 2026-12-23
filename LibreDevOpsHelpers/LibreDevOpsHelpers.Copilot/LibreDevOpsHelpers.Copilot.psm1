@@ -9,10 +9,6 @@ Set-StrictMode -Version Latest
 #
 # - JSON is read by this module's own reader. It refuses NaN and Infinity, which are not JSON and
 #   which Python lets through, and says where a file is not JSON in its own words.
-# - A manifest, an agent or a plugin that is JSON but not an object is a FAIL. The ldo CLI passes it.
-# - A finding on a list's item counts every item before it. The ldo CLI leaves out those that are
-#   not maps in a few places, and so names another.
-# - A zip that unpacks to more than 256 MB in all is refused, as one too big to read.
 # - Publish-LdoCopilotApp has no -MaxChanges: a run publishes one package.
 # - ldo copilot test, which runs an agent's KQL in the Kusto emulator, has no twin here.
 #
@@ -553,7 +549,8 @@ class LdoCopilotPackages {
     # The path inside the package of a file that another of its files names: null for an address,
     # an absolute path, or one that leaves the package.
     static [string] Resolve([string]$from, [string]$reference) {
-        if ([LdoCopilotAddress]::new($reference).Scheme -or $reference.StartsWith('/') -or $reference.Contains('\')) { return $null }
+        $address = [LdoCopilotAddress]::new($reference)
+        if ($address.Odd -or $address.Scheme -or $reference.StartsWith('/') -or $reference.Contains('\')) { return $null }
         $parts = [System.Collections.Generic.List[string]]::new()
         $folder = $from.Substring(0, [Math]::Max($from.LastIndexOf('/'), 0))
         foreach ($part in "$folder/$reference".Split('/')) {
@@ -596,7 +593,9 @@ class LdoCopilotPackages {
 
 class LdoCopilotAddress {
     # What an address holds: its scheme (empty for none), its path and its query. Any text is
-    # read, as a manifest may hold any.
+    # read, as a manifest may hold any: Odd says that its host is one no address can have, as in
+    # https://[example.
+    [bool]$Odd = $false
     [string]$Scheme = ''
     [string]$Path = ''
     [string]$Query = ''
@@ -608,11 +607,25 @@ class LdoCopilotAddress {
             $this.Scheme = $named.Groups[1].Value.ToLowerInvariant()
             $rest = $rest.Substring($named.Length)
         }
-        $rest = [regex]::Replace($rest, '\A//[^/?#]*', '')
+        $server = [regex]::Match($rest, '\A//([^/?#]*)')
+        if ($server.Success) {
+            $this.Odd = [LdoCopilotAddress]::IsOdd($server.Groups[1].Value)
+            $rest = $rest.Substring($server.Length)
+        }
         $rest = $rest.Split('#', 2)[0]
         $parts = $rest.Split('?', 2)
         $this.Path = $parts[0]
         if ($parts.Count -gt 1) { $this.Query = $parts[1] }
+    }
+
+    # Brackets hold an IPv6 address, both of them, with nothing else but a sign-in or a port.
+    static [bool] IsOdd([string]$server) {
+        if ($server -notmatch '[\[\]]') { return $false }
+        $held = [regex]::Match($server, '\A(?:[^\[\]]*@)?\[([^\[\]]*)\](?::[^\[\]]*)?\z')
+        if (-not $held.Success) { return $true }
+        $address = $null
+        $text = $held.Groups[1].Value
+        return -not ($text.Contains(':') -and [System.Net.IPAddress]::TryParse($text, [ref]$address)) -and $text -notmatch '\Av[0-9a-f]+\.[^\s]+\z'
     }
 }
 
@@ -1738,6 +1751,7 @@ class LdoCopilotPackage {
                 if ($url -isnot [string]) { continue }
                 $where = @('capabilities', $number, 'sites', $site, 'url')
                 $address = [LdoCopilotAddress]::new($url)
+                if ($address.Odd) { $file.Fail($where, 'agent-web-search', 'is not a web address'); continue }
                 if ($address.Query) { $file.Fail($where, 'agent-web-search', 'a site has no query string') }
                 if (@($address.Path.Split('/') | Where-Object { $_ }).Count -gt 2) { $file.Fail($where, 'agent-web-search', 'a site has at most two path segments') }
             }
