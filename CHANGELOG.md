@@ -32,6 +32,11 @@ All notable changes to LibreDevOpsHelpers are recorded here.
   unless given `-Write`. Every role is read before any request is sent, one already as asked or
   waiting for approval is left alone, one run sends 20 requests at most unless `-MaxChanges`
   raises it, and each is sent once.
+- `Get-LdoServiceNowSecurityIncident`, `Get-LdoServiceNowField`, `Get-LdoServiceNowChoice` and
+  `New-LdoServiceNowSecurityIncident`, the twins of `ldo snow sir`: ServiceNow security incidents
+  listed, and raised with every value checked against the instance first. Nothing is raised unless
+  given `-Write`, an open one with the same short description is left alone, and a new one is sent
+  once. Signs in with a username and password, or OAuth as an application or a person.
 
 ### Changed
 - `Get-LdoDefenderPlan` without a name returns one object per plan. It returned a single object with

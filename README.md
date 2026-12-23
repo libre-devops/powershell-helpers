@@ -340,6 +340,29 @@ Defender for Endpoint on Linux (`mdatp`).
 - Windows AV: `Get-LdoDefenderAvStatus`, `Start-LdoDefenderAvScan`, `Update-LdoDefenderAvSignature`, `Add-LdoDefenderAvExclusion`
 - Linux (mdatp): `Get-LdoMdatpHealth`, `Start-LdoMdatpScan`, `Update-LdoMdatpDefinition`, `Add-LdoMdatpExclusion`
 
+### ServiceNow
+Security incidents (`sn_si_incident`) through the Table API. The instance must have Security
+Incident Response. Each is the twin of an `ldo snow sir` command.
+- `Get-LdoServiceNowSecurityIncident` lists the open ones, or all with `-All`; `-Mine` and `-Query`
+  narrow them.
+- `Get-LdoServiceNowField` gives the fields this instance has, and `Get-LdoServiceNowChoice` what
+  each may be set to.
+- `New-LdoServiceNowSecurityIncident` raises one, and only says what it would raise unless given
+  `-Write`. Every value is checked against the instance first, by the name or label people read.
+  An open one with the same short description is left alone, and a new one is sent once.
+
+```powershell
+$env:SNOW_INSTANCE_URL = 'https://dev12345.service-now.com'
+Get-LdoServiceNowSecurityIncident -Mine -Credential (Get-Credential)
+Get-LdoServiceNowChoice severity
+New-LdoServiceNowSecurityIncident 'Phishing email reported by finance' -Field @{ category = 'Phishing'; severity = 'High' } -Write
+```
+
+Sign in with `-Credential`, or as an OAuth application with `-ClientId` and `-ClientSecret` (a
+SecureString), or as a person through that application with all three. Left out, they are read
+from `SNOW_INSTANCE_USERNAME`, `SNOW_INSTANCE_PASSWORD`, `SNOW_CLIENT_ID` and `SNOW_CLIENT_SECRET`.
+Nothing is kept or logged.
+
 ### Kql
 Custom detection rules and KQL, offline. Each is the twin of an `ldo xdr detections` command, and
 both meet the same shared cases in `tests/shared`.
