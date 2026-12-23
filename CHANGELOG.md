@@ -10,6 +10,14 @@ All notable changes to LibreDevOpsHelpers are recorded here.
   and `-SchemaPath` on `Test-LdoYaml` and `Test-LdoJson`). A key that is not among those
   `propertyNames` lists is told with the name meant, as `additionalProperties: false` tells one. A
   schema that says it is draft 4 is read as draft 7. As the ldo CLI reads them.
+- `Test-LdoCopilotPackage`, the twin of `ldo copilot validate`: checks Copilot agents offline.
+  Microsoft 365 Copilot app packages, and the declarative agents, API plugins and skills in them,
+  against Microsoft's own schemas for the versions they declare (shipped in the module) and what the
+  schemas leave out; Security Copilot manifests against Microsoft's manifest reference; and
+  Security Store packages. It takes folders, zips and files, and searches a folder of agents.
+  `-Store` adds the store rules: Marketplace policy 1140.9 and the Security Store's review.
+  `-Quiet` answers whether anything failed, and `-Strict` counts a warning. A zip is read in
+  memory, never unpacked to disk.
 
 ### Changed
 - `Get-LdoDefenderPlan` without a name returns one object per plan. It returned a single object with
@@ -24,6 +32,9 @@ All notable changes to LibreDevOpsHelpers are recorded here.
 - The example for `Get-LdoDefenderSecureScore` reads the score where it is, in `percentage`.
 - A JSON Schema `pattern` counts a character past U+FFFF, such as an emoji, as one character: `^.$`
   did not match one, as it does in the ldo CLI.
+- JSON nested hundreds deep, or broken some 80 levels down, ended the PowerShell session in
+  `ConvertFrom-LdoJson` and everything that reads JSON through it. Maps and lists are read to 500
+  deep, and deeper is an error that says so.
 
 ## 3.6.0
 

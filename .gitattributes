@@ -15,3 +15,7 @@
 
 # The Logic Apps schema is the ldo CLI's file byte for byte: keep its line endings.
 LibreDevOpsHelpers/LibreDevOpsHelpers.LogicApps/workflow-definition.schema.json text eol=lf
+
+# Microsoft's Copilot schemas are its files byte for byte, as their SHA-256 in index.json says:
+# keep their line endings.
+LibreDevOpsHelpers/LibreDevOpsHelpers.Copilot/schemas/*.json -text

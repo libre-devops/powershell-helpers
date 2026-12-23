@@ -196,6 +196,13 @@ Describe 'ConvertFrom-LdoJson' {
         $document['a'] | Should -Be 1
     }
 
+    It 'reads what is nested deep, and refuses what is nested deeper than anything written by hand or tool' {
+        $document = ConvertFrom-LdoJson -Content ('{"a": [' * 250 + '1' + ']}' * 250)
+        $document['a'][0]['a'][0]['a'].Count | Should -Be 1
+        { ConvertFrom-LdoJson -Content ('[' * 100000) } | Should -Throw -ExpectedMessage 'content: not JSON: maps and lists nested more than 500 deep at line 1, column 501'
+        { ConvertFrom-LdoJson -Content ('[' * 499 + '}') } | Should -Throw -ExpectedMessage 'content: not JSON: Expecting value at line 1, column 500'
+    }
+
     It 'refuses nearly JSON, saying where and that -Repair fixes it' {
         { ConvertFrom-LdoJson -Content "{`n  // note`n  `"a`": 1`n}" } |
             Should -Throw -ExpectedMessage 'content: not JSON: Expecting property name enclosed in double quotes at line 2, column 3 (-Repair fixes comments, and notes each fix)'

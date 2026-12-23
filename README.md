@@ -331,6 +331,28 @@ Test-LdoDetectionRule -Path ./rules, ./hunts -ActionTypePath ./action-types.json
 (Get-LdoDetectionRuleQuery -Path ./rules/endpoint/lolbin-remote-download.yaml -ExclusionPath ./exclusions).Query
 ```
 
+### Copilot
+Copilot agents, checked offline: Microsoft 365 Copilot app packages, agent skills, Security Copilot
+manifests and Security Store packages. The twin of the ldo CLI's `ldo copilot validate`: the same
+findings, in the same words.
+- `Test-LdoCopilotPackage` takes folders, zips and files, and checks each as what it turns out to
+  be. A folder that is no package itself is searched for them, so a repository of agents is checked
+  in one run. Each finding is a `FAIL`, `WARN` or `INFO` with its file, its JSON path and a rule
+  such as `manifest-version`. `-Store` adds Marketplace policy 1140.9 and the Security Store's
+  review; `-Quiet` answers whether anything failed, and `-Strict` counts a warning too.
+
+An app package is checked against Microsoft's schemas for the versions it declares (app manifest
+1.19 to 1.31, declarative agent 1.6 to 1.9, API plugin 2.1 to 2.4), which come with the module, and
+then against what they leave out: icon sizes, the files it names, its version, its layout and size.
+Nothing is sent anywhere, and a zip is read in memory, never unpacked to disk.
+
+```powershell
+Test-LdoCopilotPackage -Path ./agents | Where-Object Level -NE INFO | Format-List
+
+# Stop a build when an agent would be refused as it is.
+if (-not (Test-LdoCopilotPackage -Path ./dist/agent.zip -Store -Quiet)) { throw 'the agent is not ready' }
+```
+
 ### LogicApps
 Consumption Logic App workflow tooling. The offline half checks a definition against the contract
 the platform enforces, with no network access and nothing deployed; the online half asks the

@@ -154,6 +154,9 @@ class LdoJsonReader {
     [int]$At
     [int]$End
     [bool]$Duplicates
+    # The most maps and lists a value may be in: what goes through them by calling itself runs out
+    # of stack at some depth, which ends the process.
+    static [int]$DepthLimit = 500
 
     LdoJsonReader([string]$text) {
         $this.Text = $text
@@ -208,13 +211,79 @@ class LdoJsonReader {
         $this.At++
     }
 
+    # A value, and all that is in it. The maps and lists it is inside are kept in a list, not by a
+    # method calling itself, so that text of any depth is read, or refused, in the same stack.
     [object] Value() {
+        $open = [System.Collections.Generic.Stack[object]]::new()
+        $keys = [System.Collections.Generic.Stack[string]]::new()
+        while ($true) {
+            $value = $null
+            if ($this.Is('{') -or $this.Is('[')) {
+                if ($open.Count -ge [LdoJsonReader]::DepthLimit) {
+                    throw [LdoJsonReadError]::new("maps and lists nested more than $([LdoJsonReader]::DepthLimit) deep", $this.Here())
+                }
+                $isMap = $this.Is('{')
+                $this.Take()
+                $this.SkipSpace()
+                if ($isMap) { $value = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal) }
+                else { $value = [System.Collections.Generic.List[object]]::new() }
+                if (-not $this.Is($(if ($isMap) { '}' } else { ']' }))) {
+                    $open.Push($value)
+                    if ($isMap) { $keys.Push($this.Key()) }
+                    continue
+                }
+                $this.Take()
+                if (-not $isMap) { $value = $value.ToArray() }
+            }
+            else { $value = $this.Scalar() }
+
+            # Put the value where it goes, and then each map or list that it ends.
+            while ($true) {
+                if ($open.Count -eq 0) { return $value }
+                $into = $open.Peek()
+                $isMap = $into -is [System.Collections.IDictionary]
+                if ($isMap) {
+                    $key = $keys.Pop()
+                    if ($into.Contains($key)) { $this.Duplicates = $true }
+                    $into[$key] = $value
+                }
+                else { $into.Add($value) }
+                $this.SkipSpace()
+                if ($this.Is(',')) {
+                    $this.Take()
+                    $this.SkipSpace()
+                    if ($isMap) { $keys.Push($this.Key()) }
+                    break
+                }
+                if (-not $this.Is($(if ($isMap) { '}' } else { ']' }))) { throw [LdoJsonReadError]::new("Expecting ',' delimiter", $this.Here()) }
+                $this.Take()
+                [void]$open.Pop()
+                if ($isMap) { $value = $into } else { $value = $into.ToArray() }
+            }
+        }
+        throw [LdoJsonReadError]::new('Expecting value', $this.Here())
+    }
+
+    # A map's next key, and the colon after it.
+    [string] Key() {
+        if ($this.At -ge $this.Tokens.Count -or $this.Tokens.Kind[$this.At] -cne 'string') {
+            throw [LdoJsonReadError]::new('Expecting property name enclosed in double quotes', $this.Here())
+        }
+        $key = [LdoJsonReader]::DecodeString($this.Tokens.Text[$this.At], $this.Tokens.Offset[$this.At])
+        $this.Take()
+        $this.SkipSpace()
+        if (-not $this.Is(':')) { throw [LdoJsonReadError]::new("Expecting ':' delimiter", $this.Here()) }
+        $this.Take()
+        $this.SkipSpace()
+        return $key
+    }
+
+    # A value that is not a map or a list.
+    [object] Scalar() {
         if ($this.At -ge $this.Tokens.Count) { throw [LdoJsonReadError]::new('Expecting value', $this.Text.Length) }
         $kind = $this.Tokens.Kind[$this.At]
         $token = $this.Tokens.Text[$this.At]
         $offset = $this.Tokens.Offset[$this.At]
-        if ($kind -ceq 'punct' -and $token -ceq '{') { return $this.Object() }
-        if ($kind -ceq 'punct' -and $token -ceq '[') { return $this.Array() }
         if ($kind -ceq 'string') {
             $this.Take()
             return [LdoJsonReader]::DecodeString($token, $offset)
@@ -233,67 +302,6 @@ class LdoJsonReader {
             throw [LdoJsonReadError]::new('Unterminated string starting at', $offset)
         }
         throw [LdoJsonReadError]::new('Expecting value', $offset)
-    }
-
-    [object] Object() {
-        $this.Take()
-        $result = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
-        $this.SkipSpace()
-        if ($this.Is('}')) {
-            $this.Take()
-            return $result
-        }
-        while ($true) {
-            if ($this.At -ge $this.Tokens.Count -or $this.Tokens.Kind[$this.At] -cne 'string') {
-                throw [LdoJsonReadError]::new('Expecting property name enclosed in double quotes', $this.Here())
-            }
-            $key = [LdoJsonReader]::DecodeString($this.Tokens.Text[$this.At], $this.Tokens.Offset[$this.At])
-            $this.Take()
-            $this.SkipSpace()
-            if (-not $this.Is(':')) { throw [LdoJsonReadError]::new("Expecting ':' delimiter", $this.Here()) }
-            $this.Take()
-            $this.SkipSpace()
-            $item = $this.Value()
-            if ($result.Contains($key)) { $this.Duplicates = $true }
-            $result[$key] = $item
-            $this.SkipSpace()
-            if ($this.Is(',')) {
-                $this.Take()
-                $this.SkipSpace()
-                continue
-            }
-            if ($this.Is('}')) {
-                $this.Take()
-                return $result
-            }
-            throw [LdoJsonReadError]::new("Expecting ',' delimiter", $this.Here())
-        }
-        throw [LdoJsonReadError]::new('Expecting value', $this.Here())
-    }
-
-    [object] Array() {
-        $this.Take()
-        $items = [System.Collections.Generic.List[object]]::new()
-        $this.SkipSpace()
-        if ($this.Is(']')) {
-            $this.Take()
-            return $items.ToArray()
-        }
-        while ($true) {
-            $items.Add($this.Value())
-            $this.SkipSpace()
-            if ($this.Is(',')) {
-                $this.Take()
-                $this.SkipSpace()
-                continue
-            }
-            if ($this.Is(']')) {
-                $this.Take()
-                return $items.ToArray()
-            }
-            throw [LdoJsonReadError]::new("Expecting ',' delimiter", $this.Here())
-        }
-        throw [LdoJsonReadError]::new('Expecting value', $this.Here())
     }
 
     static [object] Number([string]$token) {
