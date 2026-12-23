@@ -505,6 +505,19 @@ Describe 'ServiceNow' {
                 }).Results | Should -Be @('INC0', 'INC2', 'INC6')
         }
 
+        It 'asks for whole pages after a short one, and gives no more than the limit' {
+            $instance = New-Instance
+            $instance.Tables['incident'] = @(0..60 | ForEach-Object { @{ number = "INC$_" } })
+            $instance.Hidden = @(0..49 | ForEach-Object { "INC$_" })
+            $run = Invoke-SnowRun $instance {
+                $kept = $script:SnowPageSize
+                try { $script:SnowPageSize = 20; (Get-LdoServiceNowRecord -Session (Connect-LdoServiceNow -Bound @{}) -Table incident -Limit 2).number }
+                finally { $script:SnowPageSize = $kept }
+            }
+            $run.Results | Should -Be @('INC50', 'INC51')
+            $instance.Requests.Count | Should -Be 4
+        }
+
         It 'keeps text that looks like a date as the instance wrote it' {
             $instance = New-Instance
             $instance.Tables['sn_si_incident'][0].short_description = '2026-12-20T09:30:00Z'

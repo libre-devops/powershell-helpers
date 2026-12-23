@@ -297,7 +297,8 @@ function ConvertFrom-LdoServiceNowAnswer {
 function Get-LdoServiceNowRecord {
     # Internal: the records of a table that match an encoded query, up to Limit (0 for all). A
     # page may be short because access controls took rows out of it, so the pages go on for as
-    # long as the instance's own count says there are more.
+    # long as the instance's own count says there are more. After a short one they are whole
+    # pages: a small Limit would otherwise ask for a long run of hidden rows a few at a time.
     [OutputType([hashtable])]
     param([Parameter(Mandatory)][hashtable]$Session, [Parameter(Mandatory)][string]$Table, [string]$Query = '', [string[]]$Field = @(), [int]$Limit = 0, [switch]$DisplayValue)
 
@@ -306,19 +307,21 @@ function Get-LdoServiceNowRecord {
     if ($Field.Count -gt 0) { $asked.sysparm_fields = $Field -join ',' }
     $found = 0
     $offset = 0
+    $short = $false
     while ($true) {
-        $size = if ($Limit -gt 0) { [Math]::Min($script:SnowPageSize, $Limit - $found) } else { $script:SnowPageSize }
+        $size = if ($Limit -gt 0 -and -not $short) { [Math]::Min($script:SnowPageSize, $Limit - $found) } else { $script:SnowPageSize }
         $asked.sysparm_limit = "$size"
         $asked.sysparm_offset = "$offset"
         $text = @(foreach ($name in $asked.Keys) { "$name=$([uri]::EscapeDataString($asked[$name]))" }) -join '&'
         $answer = Invoke-LdoServiceNowRequest -Session $Session -Path "/api/now/table/$Table" -Query $text
         $rows = @(ConvertFrom-LdoServiceNowAnswer -Answer $answer -Table $Table)
-        $rows
+        $short = $rows.Count -lt $size
+        if ($Limit -gt 0) { $rows | Select-Object -First ($Limit - $found) } else { $rows }
         $found += $rows.Count
         $offset += $size
         $total = 0
         $counted = $null -ne $answer.Headers -and [int]::TryParse("$($answer.Headers['X-Total-Count'])", [ref]$total)
-        $more = $rows.Count -ge $size -or ($counted -and $offset -lt $total)
+        $more = -not $short -or ($counted -and $offset -lt $total)
         if (-not $more -or ($Limit -gt 0 -and $found -ge $Limit)) { return }
     }
 }
