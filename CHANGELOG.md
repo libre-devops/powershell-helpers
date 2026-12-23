@@ -2,7 +2,7 @@
 
 All notable changes to LibreDevOpsHelpers are recorded here.
 
-## Unreleased
+## 3.7.0
 
 ### Added
 - A JSON Schema may use `propertyNames` and `dependencies` (key names, or a schema), and `\p{L}` and
@@ -43,7 +43,7 @@ All notable changes to LibreDevOpsHelpers are recorded here.
   the plans under `value`, so a script that reads `.value` no longer needs to.
 
 ### Fixed
--- An Azure role deactivated in the last few minutes is said to be that. Azure goes on listing it as
+- An Azure role deactivated in the last few minutes is said to be that. Azure goes on listing it as
   assigned with no end, and will not activate it again until it stops, so `Enable-LdoPimRole` called it
   active already and `Disable-LdoPimRole` said it was assigned outright.
 - A missing or an expired Azure PowerShell sign-in fails at once. It was tried five times over half
