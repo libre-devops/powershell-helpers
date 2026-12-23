@@ -43,9 +43,9 @@ All notable changes to LibreDevOpsHelpers are recorded here.
   the plans under `value`, so a script that reads `.value` no longer needs to.
 
 ### Fixed
-- `Get-LdoDefenderRecommendation` failed on every real subscription: the Azure CLI names `source`
-  twice in an assessment's `resourceDetails`, once empty and once as `Source`, which
-  `ConvertFrom-Json` refuses. The value that is set is kept.
+-- An Azure role deactivated in the last few minutes is said to be that. Azure goes on listing it as
+  assigned with no end, and will not activate it again until it stops, so `Enable-LdoPimRole` called it
+  active already and `Disable-LdoPimRole` said it was assigned outright.
 - A missing or an expired Azure PowerShell sign-in fails at once. It was tried five times over half
   a minute, as if the network were down.
 - The example for `Get-LdoDefenderSecureScore` reads the score where it is, in `percentage`.

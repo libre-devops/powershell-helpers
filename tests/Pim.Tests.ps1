@@ -83,6 +83,19 @@ BeforeAll {
         Add-To $Item @{ id = 'request-1'; status = $Status; action = $Action }
     }
 
+    # An Azure role activated at nine and deactivated at two minutes to ten, as Resource Manager
+    # lists it for some minutes after: assigned, with no end. With it, the person's own requests.
+    function New-GivenBack {
+        param([hashtable]$Item = (New-AzureRole), [string]$Since = '2026-09-24T09:00:00Z', [string]$Asked = '2026-09-24T09:00:00Z', [string]$Ended = '2026-09-24T09:58:00Z', [string]$Status = 'Revoked', [hashtable]$Other = @{})
+        [pscustomobject]@{
+            Left = Add-To $Item @{ assignmentType = 'Assigned'; startDateTime = $Since }
+            Requests = @(
+                (Add-To (Add-To $Item @{ requestType = 'SelfActivate'; status = 'Provisioned'; createdOn = $Asked; scheduleInfo = @{ startDateTime = $Asked } }) $Other)
+                (Add-To (Add-To $Item @{ requestType = 'SelfDeactivate'; status = $Status; createdOn = $Ended }) $Other)
+            )
+        }
+    }
+
     # A tenant's PIM as whoever is signed in sees it. Eligible, Active and Requests hold what
     # each area's API lists, and Rules each area's settings (Owners has those of a group's
     # owners, when they have any of their own). Sent is every request that would change something;
@@ -974,6 +987,63 @@ Describe 'Deactivating a PIM role' {
         $run = Disable-Role $tenant
         $run.Results[0].Result | Should -BeExactly $(if ($Goes) { 'to change' } else { 'activated less than five minutes ago' })
         if (-not $Goes) { $run.Logged | Should -Contain 'WARN Role Global Reader was activated less than five minutes ago: left alone.' }
+    }
+}
+
+Describe 'An Azure role that was given back a moment ago' {
+    BeforeAll { $script:Owner = @{ Role = 'Owner'; Scope = $script:Scope } }
+
+    It 'is not activated again yet, which Azure would refuse' {
+        $gone = New-GivenBack
+        $tenant = New-UsualTenant
+        $tenant.Active['azure'] = @($gone.Left)
+        $tenant.Requests['azure'] = $gone.Requests
+        $run = Enable-Role $tenant -Parameter $script:Owner -More @{ Write = $true }
+        $run.Results[0].Result | Should -BeExactly 'deactivated too recently to be activated again'
+        $run.Logged | Should -Contain 'WARN Role Owner was deactivated too recently to be activated again: left alone.'
+        $tenant.Sent.Count | Should -Be 0
+        @($tenant.Read | Where-Object { $_ -match 'olicy' }).Count | Should -Be 0
+    }
+
+    It 'is held once it was activated since' {
+        $gone = New-GivenBack
+        $tenant = New-UsualTenant
+        $tenant.Active['azure'] = @($gone.Left, (ConvertTo-Activated (New-AzureRole) -Since '2026-09-24T09:50:00Z'))
+        $tenant.Requests['azure'] = $gone.Requests
+        (Enable-Role $tenant -Parameter $script:Owner).Results[0].Result | Should -BeExactly 'as asked already'
+        (Disable-Role $tenant -Parameter $script:Owner).Results[0].Result | Should -BeExactly 'to change'
+    }
+
+    It 'is not held, which its requests are read to tell' {
+        $gone = New-GivenBack -Asked '2026-09-24T09:00:01.4464317Z'
+        $tenant = New-UsualTenant
+        $tenant.Active['azure'] = @($gone.Left)
+        $tenant.Requests['azure'] = $gone.Requests
+        (Disable-Role $tenant -Parameter $script:Owner -More @{ Write = $true }).Results[0].Result | Should -BeExactly 'as asked already'
+        $tenant.Sent.Count | Should -Be 0
+        @($tenant.Read | Where-Object { $_ -match 'Requests' }).Count | Should -Be 1
+    }
+
+    It 'is held all the same when <Name>' -ForEach @(
+        @{ Name = 'it was assigned before the activation'; Change = @{ Since = '2026-01-01T00:00:00Z' } }
+        @{ Name = 'the deactivation was refused'; Change = @{ Status = 'Failed' } }
+        @{ Name = 'the deactivation came before it'; Change = @{ Ended = '2026-09-24T08:00:00Z' } }
+        @{ Name = 'the requests are at another scope'; Change = @{ Other = @{ scope = '/subscriptions/33333333-3333-3333-3333-333333333333' } } }
+        @{ Name = 'the requests are for another role'; Change = @{ Other = @{ roleDefinitionId = '/providers/Microsoft.Authorization/roleDefinitions/11111111-1111-1111-1111-111111111111' } } }
+    ) {
+        $gone = New-GivenBack @Change
+        $tenant = New-UsualTenant
+        $tenant.Active['azure'] = @($gone.Left)
+        $tenant.Requests['azure'] = $gone.Requests
+        (Disable-Role $tenant -Parameter $script:Owner).Results[0].Result | Should -BeExactly 'assigned outright, not activated'
+    }
+
+    It 'is held when no deactivation was asked for' {
+        $gone = New-GivenBack
+        $tenant = New-UsualTenant
+        $tenant.Active['azure'] = @($gone.Left)
+        $tenant.Requests['azure'] = @($gone.Requests[0])
+        (Disable-Role $tenant -Parameter $script:Owner).Results[0].Result | Should -BeExactly 'assigned outright, not activated'
     }
 }
 

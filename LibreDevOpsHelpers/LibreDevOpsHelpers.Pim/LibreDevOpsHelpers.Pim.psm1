@@ -49,6 +49,8 @@ $script:PimContentType = 'application/json; charset=utf-8'
 $script:PimWaiting = 'waiting for approval'
 $script:PimStanding = 'assigned outright, not activated'
 $script:PimTooSoon = 'activated less than five minutes ago'
+# Why a role that is not held cannot be activated yet.
+$script:PimJustEnded = 'deactivated too recently to be activated again'
 # Microsoft refuses to deactivate a role in its first five minutes.
 $script:PimSettle = [timespan]::FromMinutes(5)
 # What a request can come back as that says it will not happen, and what it comes back as
@@ -63,7 +65,7 @@ $script:PimRefusals = [ordered]@{
     'MfaRule' = 'the role wants MFA, and this sign-in has not done it: sign in again with MFA, then run this again'
     'AcrsValidationFailed' = 'the role wants a Conditional Access authentication context, which cannot be given from here: activate it in the portal'
     'ActiveDurationTooShort' = 'a role cannot be deactivated in its first five minutes: try again shortly'
-    'RoleAssignmentExists' = 'the role is active already'
+    'RoleAssignmentExists' = 'the role is active already, or was deactivated moments ago: try again in a few minutes'
     'PendingRoleAssignmentRequest' = 'a request for this role is waiting already'
     'JustificationRule' = 'the role wants a reason it will accept'
     'TicketingRule' = 'the role wants a ticket: give its number with -Ticket'
@@ -475,9 +477,10 @@ function ConvertTo-LdoPimRecord {
 
 function Get-LdoPimListed {
     # Internal: what the area's API lists for whoever is signed in: their eligible roles, their
-    # active ones and, unless left out, the requests made for them.
+    # active ones and, unless left out, the requests made for them. An Azure role listed at Scope
+    # as assigned outright has them read all the same: they say whether it was just given back.
     [OutputType([pscustomobject])]
-    param([Parameter(Mandatory)][hashtable]$Run, [switch]$WithoutRequest)
+    param([Parameter(Mandatory)][hashtable]$Run, [switch]$WithoutRequest, [string]$Scope)
 
     $mine = '/filterByCurrentUser(on=''principal'')'
     $address = switch -CaseSensitive ($Run.Area) {
@@ -511,27 +514,59 @@ function Get-LdoPimListed {
         $found = @(foreach ($item in (Get-LdoPimCollection -Run $Run -Uri $address[$state])) { ConvertTo-LdoPimRecord -Run $Run -Item $item -State $state })
         $found | Sort-Object -Property Role, Scope -Stable
     }
+    $items = @(& $read 'eligible') + @(& $read 'active')
+    $outright = $Run.Area -ceq 'azure' -and $Scope.Length -gt 0 -and
+        @($items | Where-Object { $_.State -ceq 'active' -and -not $_.Activated -and (Test-LdoPimSame -First $_.Place -Second $Scope) }).Count -gt 0
     return [pscustomobject]@{
-        Items = @(& $read 'eligible') + @(& $read 'active')
-        Requests = @(if (-not $WithoutRequest) { & $read 'request' })
+        Items = $items
+        Requests = @(if (-not $WithoutRequest -or $outright) { & $read 'request' })
     }
+}
+
+function Test-LdoPimGivenBack {
+    # Internal: whether an Azure role listed as assigned outright was in fact activated, and has
+    # been deactivated since. For some minutes after a role is deactivated Resource Manager lists
+    # it as assigned, with no end, though the role assignment behind it has gone, and refuses to
+    # activate it again (RoleAssignmentExists). Such a role began with an activation of theirs,
+    # which a role that was assigned did not. Request is the person's own for that role at that
+    # scope.
+    [OutputType([bool])]
+    param([Parameter(Mandatory)]$Item, [AllowEmptyCollection()][object[]]$Request = @())
+
+    if ($Item.State -cne 'active' -or $Item.Activated -or $null -eq $Item.Starts) { return $false }
+    $began = $false
+    $ended = $false
+    foreach ($one in $Request) {
+        $properties = Get-LdoPimField -Record $one.Raw -Name 'properties'
+        if ($one.Action -eq 'SelfActivate') {
+            $starts = Get-LdoPimMoment -Record (Get-LdoPimField -Record $properties -Name 'scheduleInfo') -Name 'startDateTime'
+            # The two starts may be written a moment apart.
+            if ($null -ne $starts -and ($starts - $Item.Starts).Duration().TotalSeconds -le 2) { $began = $true }
+        }
+        elseif ($one.Action -eq 'SelfDeactivate' -and $one.Status -in 'Revoked', 'Provisioned') {
+            $created = Get-LdoPimMoment -Record $properties -Name 'createdOn'
+            if ($null -ne $created -and $created -gt $Item.Starts) { $ended = $true }
+        }
+    }
+    return $began -and $ended
 }
 
 function New-LdoPimStanding {
     # Internal: one role as it stands for whoever is signed in, out of what the API listed.
     # Eligible is set when it can be activated, Active when it is held now, Waiting when an
-    # activation has been asked for and not yet approved. Name is what to call it in a sentence:
+    # activation has been asked for and not yet approved, GivenBack for an Azure role deactivated
+    # so recently that Azure will not activate it again yet. Name is what to call it in a sentence:
     # for a group 'member of' it, since 'member' alone does not say which.
     [OutputType([pscustomobject])]
     param([Parameter(Mandatory)][string]$Area, [Parameter(Mandatory)]$Listed, [Parameter(Mandatory)][string]$Key, [Parameter(Mandatory)][string]$Place)
 
     $here = @($Listed.Items | Where-Object { (Test-LdoPimSame -First $_.Key -Second $Key) -and (Test-LdoPimSame -First $_.Place -Second $Place) })
     $eligible = @($here | Where-Object { $_.State -ceq 'eligible' })
+    $own = @($Listed.Requests | Where-Object { (Test-LdoPimSame -First $_.Key -Second $Key) -and (Test-LdoPimSame -First $_.Place -Second $Place) })
     # Held by having been activated, when it is held that way at all: that one can be undone.
-    $active = @($here | Where-Object { $_.State -ceq 'active' } | Sort-Object -Property { -not $_.Activated } -Stable)
-    $waiting = @($Listed.Requests | Where-Object {
-            $_.Action -eq 'selfActivate' -and $_.Status -eq 'PendingApproval' -and (Test-LdoPimSame -First $_.Key -Second $Key) -and (Test-LdoPimSame -First $_.Place -Second $Place)
-        })
+    $left = @($here | Where-Object { $Area -ceq 'azure' -and (Test-LdoPimGivenBack -Item $_ -Request $own) })
+    $active = @($here | Where-Object { $_.State -ceq 'active' -and $_ -notin $left } | Sort-Object -Property { -not $_.Activated } -Stable)
+    $waiting = @($own | Where-Object { $_.Action -eq 'selfActivate' -and $_.Status -eq 'PendingApproval' })
     return [pscustomobject]@{
         Area = $Area
         Role = $here[0].Role
@@ -542,6 +577,7 @@ function New-LdoPimStanding {
         Eligible = if ($eligible.Count -gt 0) { $eligible[0] } else { $null }
         Active = if ($active.Count -gt 0) { $active[0] } else { $null }
         Waiting = if ($waiting.Count -gt 0) { $waiting[0] } else { $null }
+        GivenBack = $left.Count -gt 0 -and $active.Count -eq 0
         Settings = $null
     }
 }
@@ -688,7 +724,7 @@ function Get-LdoPimNamedStanding {
     [OutputType([pscustomobject])]
     param([Parameter(Mandatory)][hashtable]$Run, [Parameter(Mandatory)]$Named, [Parameter(Mandatory)][ValidateSet('Activate', 'Deactivate', 'Show')][string]$For)
 
-    $listed = Get-LdoPimListed -Run $Run -WithoutRequest:($For -ceq 'Deactivate')
+    $listed = Get-LdoPimListed -Run $Run -WithoutRequest:($For -ceq 'Deactivate') -Scope $Named.Scope
     $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($name in $Named.Names) {
         $which = switch -CaseSensitive ($Named.Area) {
@@ -698,7 +734,7 @@ function Get-LdoPimNamedStanding {
         }
         if (-not $seen.Add("$($which.Key)|$($which.Place)")) { continue }
         $standing = New-LdoPimStanding -Area $Named.Area -Listed $listed -Key $which.Key -Place $which.Place
-        $toActivate = $null -ne $standing.Eligible -and $null -eq $standing.Active -and $null -eq $standing.Waiting
+        $toActivate = $null -ne $standing.Eligible -and $null -eq $standing.Active -and $null -eq $standing.Waiting -and -not $standing.GivenBack
         if ($For -ceq 'Show' -or ($For -ceq 'Activate' -and $toActivate)) { $standing.Settings = Get-LdoPimSetting -Run $Run -Standing $standing }
         $standing
     }
@@ -944,6 +980,7 @@ function Get-LdoPimPlan {
     }
     if ($null -ne $Standing.Active) { return $plan }
     if ($null -ne $Standing.Waiting) { $plan.Problem = $script:PimWaiting; return $plan }
+    if ($Standing.GivenBack) { $plan.Problem = $script:PimJustEnded; return $plan }
     $span = Get-LdoPimSpan -Standing $Standing -Asked $Asked
     if ($Standing.Settings.RequiresTicket -and $Asked.Ticket.Length -eq 0) { throw [LdoPimError]::new("$($Standing.Name) wants a ticket", 'give its number with -Ticket') }
     $plan.Changes = @(
@@ -1207,7 +1244,8 @@ function Enable-LdoPimRole {
         before any is sent:
 
         - A role active already is left alone, and so is one whose request is waiting for
-          approval, so running it twice asks once.
+          approval, so running it twice asks once. An Azure role deactivated in the last few
+          minutes is left alone too: Azure refuses to activate it until it stops listing it.
         - A role that is not yours to activate stops the run with nothing sent, saying where it is
           yours when it is yours somewhere else. An Azure role is activated at the scope its
           eligibility is at.
