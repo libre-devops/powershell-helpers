@@ -57,6 +57,28 @@ Describe 'Invoke-LdoWithRetry' {
         $script:retries | Should -Be 1
     }
 
+    It 'does not retry a missing or an expired sign-in' -ForEach @(
+        @{ Message = 'Run Connect-AzAccount to login.' }
+        @{ Message = 'Your Azure credentials have not been set up or have expired, please run Connect-AzAccount to set up your Azure credentials.' }
+    ) {
+        $script:calls = 0
+        $text = $Message
+        { Invoke-LdoWithRetry -OperationName 'signed out' -MaxRetries 4 -InitialDelaySeconds 0 -MaxDelaySeconds 0 -ScriptBlock {
+                $script:calls++
+                throw $text
+            } } | Should -Throw '*Connect-AzAccount*'
+        $script:calls | Should -Be 1
+    }
+
+    It 'still retries an error with no HTTP response' {
+        $script:calls = 0
+        { Invoke-LdoWithRetry -OperationName 'no network' -MaxRetries 3 -InitialDelaySeconds 0 -MaxDelaySeconds 0 -ScriptBlock {
+                $script:calls++
+                throw 'No such host is known.'
+            } } | Should -Throw
+        $script:calls | Should -Be 3
+    }
+
     It 'gives up after MaxRetries on persistent transient errors' {
         $script:tries = 0
         { Invoke-LdoWithRetry -OperationName 'always503' -MaxRetries 3 -InitialDelaySeconds 0 -MaxDelaySeconds 0 -ScriptBlock {

@@ -112,7 +112,8 @@ function Invoke-LdoWithRetry {
     .DESCRIPTION
         Retries the script block on transient failures: any error with no HTTP response
         (transport or DNS), or an HTTP status in RetryStatusCodes. Non-retryable errors
-        such as 400 or 403 fail immediately rather than looping. Backoff is exponential
+        such as 400 or 403 fail immediately rather than looping, and so does a missing or
+        expired Azure PowerShell sign-in, which waiting cannot fix. Backoff is exponential
         with a cap and small jitter, and honours a server Retry-After header when present.
 
     .PARAMETER ScriptBlock
@@ -184,7 +185,9 @@ function Invoke-LdoWithRetry {
             $detail = Get-LdoGraphErrorDetail -ErrorRecord $err
 
             $hasResponse = $status -gt 0
-            $isRetryable = (-not $hasResponse) -or ($RetryStatusCodes -contains $status)
+            # Az reports a missing or an expired sign-in with no HTTP response, naming the command to run.
+            $needsSignIn = (-not $hasResponse) -and "$($err.Exception.Message)" -match '\bConnect-AzAccount\b'
+            $isRetryable = (-not $needsSignIn) -and ((-not $hasResponse) -or ($RetryStatusCodes -contains $status))
 
             if (-not $isRetryable -or $attempt -ge $MaxRetries) {
                 Write-LdoLog -Level ERROR -Message "'$OperationName' failed on attempt $attempt of $($MaxRetries): $detail"

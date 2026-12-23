@@ -112,10 +112,69 @@ Describe 'Defender module surface' {
     }
 
     It 'does not export internal helpers' -ForEach @(
-        'Assert-LdoWindowsDefender', 'Invoke-LdoMdatpCommand', 'Get-LdoDefenderPivotPlan', 'Read-LdoDefenderPivotResult',
+        'Assert-LdoWindowsDefender', 'ConvertFrom-LdoAzureReply', 'Invoke-LdoMdatpCommand', 'Get-LdoDefenderPivotPlan', 'Read-LdoDefenderPivotResult',
         'Get-LdoDefenderIncidentPlan', 'Send-LdoDefenderIncidentPlan', 'Resolve-LdoDefenderIncidentAsk'
     ) {
         Get-Command $_ -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Defender for Cloud, as the Azure CLI replies' {
+
+    BeforeAll {
+        # Runs a command with az answering what is given, and gives what the command returned.
+        function Invoke-WithAzReply {
+            param([string]$Reply, [scriptblock]$Command)
+            InModuleScope LibreDevOpsHelpers.Defender -Parameters @{ reply = $Reply; command = $Command } {
+                param($reply, $command)
+                $script:azReply = $reply
+                function az { $script:azAsked = "$args"; $global:LASTEXITCODE = 0; return $script:azReply -split "`n" }
+                Mock Assert-LdoCommand {}
+                Mock Write-LdoLog {}
+                & ([scriptblock]::Create("$command"))
+            }
+        }
+
+        $script:assessments = @(
+            '['
+            '  {"displayName": "MFA should be on", "status": {"code": "Unhealthy"}, "resourceDetails": {"source": null, "Id": "/subscriptions/s", "Source": "Azure"}},'
+            '  {"displayName": "Vaults need a firewall", "status": {"code": "Healthy"}, "resourceDetails": {"Source": "Azure", "source": null}, "tags": ["a"], "none": []}'
+            ']'
+        ) -join "`n"
+    }
+
+    It 'reads assessments whose details name source twice, and keeps the value' {
+        $found = @(Invoke-WithAzReply -Reply $assessments -Command { Get-LdoDefenderRecommendation })
+        $found | Should -HaveCount 2
+        $found.displayName | Should -Be @('MFA should be on', 'Vaults need a firewall')
+        $found[0].resourceDetails.Source | Should -Be 'Azure'
+        $found[1].resourceDetails.Source | Should -Be 'Azure'
+        $found[0].resourceDetails.Id | Should -Be '/subscriptions/s'
+        , $found[1].tags | Should -BeOfType [array]
+        $found[1].tags | Should -Be @('a')
+        , $found[1].none | Should -BeOfType [array]
+        $found[1].none | Should -HaveCount 0
+    }
+
+    It 'gives only the unhealthy ones when asked' {
+        $found = @(Invoke-WithAzReply -Reply $assessments -Command { Get-LdoDefenderRecommendation -UnhealthyOnly })
+        $found.displayName | Should -Be @('MFA should be on')
+    }
+
+    It 'gives nothing when there are no assessments' {
+        @(Invoke-WithAzReply -Reply '[]' -Command { Get-LdoDefenderRecommendation }) | Should -HaveCount 0
+    }
+
+    It 'gives one object per plan' {
+        $reply = '{"value": [{"name": "KeyVaults", "pricingTier": "Free"}, {"name": "StorageAccounts", "pricingTier": "Standard"}]}'
+        $plans = @(Invoke-WithAzReply -Reply $reply -Command { Get-LdoDefenderPlan })
+        $plans.name | Should -Be @('KeyVaults', 'StorageAccounts')
+        @($plans | Where-Object pricingTier -EQ 'Standard').name | Should -Be 'StorageAccounts'
+    }
+
+    It 'gives a plan asked for by name as itself' {
+        $plan = Invoke-WithAzReply -Reply '{"name": "KeyVaults", "pricingTier": "Free"}' -Command { Get-LdoDefenderPlan -Name KeyVaults }
+        $plan.pricingTier | Should -Be 'Free'
     }
 }
 

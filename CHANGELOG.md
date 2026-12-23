@@ -2,6 +2,20 @@
 
 All notable changes to LibreDevOpsHelpers are recorded here.
 
+## Unreleased
+
+### Changed
+- `Get-LdoDefenderPlan` without a name returns one object per plan. It returned a single object with
+  the plans under `value`, so a script that reads `.value` no longer needs to.
+
+### Fixed
+- `Get-LdoDefenderRecommendation` failed on every real subscription: the Azure CLI names `source`
+  twice in an assessment's `resourceDetails`, once empty and once as `Source`, which
+  `ConvertFrom-Json` refuses. The value that is set is kept.
+- A missing or an expired Azure PowerShell sign-in fails at once. It was tried five times over half
+  a minute, as if the network were down.
+- The example for `Get-LdoDefenderSecureScore` reads the score where it is, in `percentage`.
+
 ## 3.6.0
 
 ### Added

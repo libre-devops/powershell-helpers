@@ -11,6 +11,39 @@ Set-StrictMode -Version Latest
 # Defender for Cloud (az security)
 # ---------------------------------------------------------------------------------------------
 
+function ConvertFrom-LdoAzureReply {
+    <#
+    .SYNOPSIS
+        Private. Reads the Azure CLI's JSON into objects, where ConvertFrom-Json would refuse it.
+
+    .DESCRIPTION
+        The Azure CLI gives an assessment's resourceDetails both an empty 'source' and a 'Source'
+        that holds the value. An object's property names do not tell case apart, so ConvertFrom-Json
+        refuses the whole reply. Two such keys become one property here, with the value that is set.
+    #>
+    [CmdletBinding()]
+    [OutputType([object])]
+    param([Parameter(Mandatory)][AllowEmptyString()][AllowEmptyCollection()][string[]]$Json)
+
+    $toObject = {
+        param($value)
+        if ($value -is [System.Collections.IDictionary]) {
+            $properties = [ordered]@{}
+            foreach ($key in $value.Keys) {
+                if ($null -eq $properties[$key]) { $properties[$key] = & $toObject $value[$key] }
+            }
+            return [pscustomobject]$properties
+        }
+        if ($value -is [System.Collections.IList]) {
+            return , @(foreach ($item in $value) { & $toObject $item })
+        }
+        return $value
+    }
+    # Assigned first, so a list is returned item by item and not as one object.
+    $reply = & $toObject (($Json -join "`n") | ConvertFrom-Json -AsHashtable -NoEnumerate)
+    return $reply
+}
+
 function Get-LdoDefenderSecureScore {
     <#
     .SYNOPSIS
@@ -24,7 +57,7 @@ function Get-LdoDefenderSecureScore {
         Secure score control name. Defaults to 'ascScore' (the overall subscription score).
 
     .EXAMPLE
-        (Get-LdoDefenderSecureScore).properties.score.percentage
+        (Get-LdoDefenderSecureScore).percentage
 
     .OUTPUTS
         System.Management.Automation.PSCustomObject
@@ -72,7 +105,7 @@ function Get-LdoDefenderRecommendation {
     $json = & az security assessment list -o json
     Assert-LdoLastExitCode -Operation 'az security assessment list'
 
-    $items = @($json | ConvertFrom-Json)
+    $items = @(ConvertFrom-LdoAzureReply -Json $json)
     if ($UnhealthyOnly) {
         $items = @($items | Where-Object { $_.status.code -eq 'Unhealthy' })
     }
@@ -85,7 +118,7 @@ function Get-LdoDefenderPlan {
         Returns Microsoft Defender for Cloud plan (pricing) tiers.
 
     .DESCRIPTION
-        Runs 'az security pricing list' (or 'show' for a single plan) and returns the result.
+        Runs 'az security pricing list' (or 'show' for a single plan) and returns one object per plan.
         Requires the Azure CLI to be signed in.
 
     .PARAMETER Name
@@ -93,6 +126,9 @@ function Get-LdoDefenderPlan {
 
     .EXAMPLE
         Get-LdoDefenderPlan -Name StorageAccounts
+
+    .EXAMPLE
+        Get-LdoDefenderPlan | Where-Object pricingTier -EQ 'Standard'
 
     .OUTPUTS
         System.Management.Automation.PSCustomObject
@@ -116,7 +152,10 @@ function Get-LdoDefenderPlan {
     Write-LdoLog -Level INFO -Message "az $($azArgs -join ' ')"
     $json = & az @azArgs
     Assert-LdoLastExitCode -Operation 'az security pricing'
-    return ($json | ConvertFrom-Json)
+    $reply = $json | ConvertFrom-Json
+    # The list comes as { "value": [...] }, one plan as itself.
+    if ($Name) { return $reply }
+    return $reply.value
 }
 
 function Set-LdoDefenderPlan {
