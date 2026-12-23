@@ -60,6 +60,16 @@ Describe 'Invoke-LdoWithRetry' {
         $script:retries | Should -Be 1
     }
 
+    It 'does not retry a sign-in Entra will not give a token to: <Code>' -ForEach @(@{ Code = 'AADSTS65001' }, @{ Code = 'AADSTS65002' }) {
+        $script:calls = 0
+        $text = "$($Code): refused"
+        { Invoke-LdoWithRetry -OperationName 'no permission' -MaxRetries 4 -InitialDelaySeconds 0 -MaxDelaySeconds 0 -ScriptBlock {
+                $script:calls++
+                throw $text
+            } } | Should -Throw "*$Code*"
+        $script:calls | Should -Be 1
+    }
+
     It 'does not retry a missing or an expired sign-in' -ForEach @(
         @{ Message = 'Run Connect-AzAccount to login.' }
         @{ Message = 'Your Azure credentials have not been set up or have expired, please run Connect-AzAccount to set up your Azure credentials.' }
@@ -138,6 +148,7 @@ Describe 'Get-LdoGraphToken and Clear-LdoGraphTokenCache' {
 
     It 'caches the token and only calls Get-AzAccessToken once' {
         InModuleScope LibreDevOpsHelpers.Graph {
+            Mock Get-AzContext { }
             Mock Get-AzAccessToken {
                 [pscustomobject]@{ Token = 'tok-123'; ExpiresOn = [datetimeoffset]::UtcNow.AddHours(1) }
             }
@@ -150,6 +161,7 @@ Describe 'Get-LdoGraphToken and Clear-LdoGraphTokenCache' {
 
     It 'converts a SecureString token to plaintext' {
         InModuleScope LibreDevOpsHelpers.Graph {
+            Mock Get-AzContext { }
             Mock Get-AzAccessToken {
                 $secure = ConvertTo-SecureString 'secret-tok' -AsPlainText -Force
                 [pscustomobject]@{ Token = $secure; ExpiresOn = [datetimeoffset]::UtcNow.AddHours(1) }
@@ -161,6 +173,7 @@ Describe 'Get-LdoGraphToken and Clear-LdoGraphTokenCache' {
 
     It 're-acquires after the cache is cleared' {
         InModuleScope LibreDevOpsHelpers.Graph {
+            Mock Get-AzContext { }
             Mock Get-AzAccessToken {
                 [pscustomobject]@{ Token = 'tok'; ExpiresOn = [datetimeoffset]::UtcNow.AddHours(1) }
             }
@@ -169,6 +182,50 @@ Describe 'Get-LdoGraphToken and Clear-LdoGraphTokenCache' {
             Clear-LdoGraphTokenCache
             Get-LdoGraphToken -Resource 'https://x.test' | Out-Null
             Should -Invoke Get-AzAccessToken -Times 2 -Exactly
+        }
+    }
+
+    # As Azure PowerShell reports them: its own words outside, and Entra's inside where it keeps them.
+    It 'says when the app signed in with has no permission for the API: <Name>' -ForEach @(
+        @{
+            Name = 'nobody has consented'
+            Outer = 'Authentication failed against resource https://api.test. User interaction is required. Please rerun ''Connect-AzAccount'' with additional parameter ''-AuthScope https://api.test''.'
+            Inner = 'AADSTS65001: The user or administrator has not consented to use the application with ID ''00000000-0000-0000-0000-000000000001'' named ''Example''. Send an interactive authorization request for this user and resource.'
+            Says = 'the app 00000000-0000-0000-0000-000000000001 has no permission for https://api.test in this tenant (AADSTS65001). The sign-in itself is fine*To consent yourself, run Connect-AzAccount -AuthScope https://api.test'
+        }
+        @{
+            Name = 'nobody can consent'
+            Outer = 'AADSTS65002: Consent between first party application ''00000000-0000-0000-0000-000000000001'' and first party resource ''00000000-0000-0000-0000-000000000002'' must be configured via preauthorization.'
+            Inner = ''
+            Says = 'the app 00000000-0000-0000-0000-000000000001 has no permission for https://api.test in this tenant (AADSTS65002). The sign-in itself is fine*sign in with an app of your own that has a permission for that API'
+        }
+        @{ Name = 'the app is not named'; Outer = 'AADSTS65001: no consent'; Inner = ''; Says = 'the app signed in with has no permission for https://api.test in this tenant (AADSTS65001)*' }
+    ) {
+        InModuleScope LibreDevOpsHelpers.Graph -Parameters @{ outer = $Outer; inner = $Inner; says = $Says } {
+            param($outer, $inner, $says)
+            $script:refusal = if ($inner) { [System.Exception]::new($outer, [System.Exception]::new('wrapped', [System.Exception]::new($inner))) } else { [System.Exception]::new($outer) }
+            Mock Get-AzContext { }
+            Mock Get-AzAccessToken { throw $script:refusal }
+            Mock Invoke-RestMethod { }
+            Mock Start-Sleep { }
+            Clear-LdoGraphTokenCache
+            $caught = $null
+            try { Get-LdoGraphToken -Resource 'https://api.test' } catch { $caught = $_ }
+            $caught.Exception.Message | Should -BeLike $says
+            [object]::ReferenceEquals($caught.Exception.InnerException, $script:refusal) | Should -BeTrue
+            # A request says the same, having asked once.
+            { Invoke-LdoGraphRequest -Uri 'https://api.test/x' -Resource 'https://api.test' } | Should -Throw '*has no permission for https://api.test*'
+            Should -Invoke Get-AzAccessToken -Times 2 -Exactly
+            Should -Not -Invoke Invoke-RestMethod
+        }
+    }
+
+    It 'leaves any other refusal as Azure PowerShell worded it' {
+        InModuleScope LibreDevOpsHelpers.Graph {
+            Mock Get-AzContext { }
+            Mock Get-AzAccessToken { throw 'Your Azure credentials have expired, please run Connect-AzAccount' }
+            Clear-LdoGraphTokenCache
+            { Get-LdoGraphToken -Resource 'https://api.test' } | Should -Throw 'Your Azure credentials have expired, please run Connect-AzAccount'
         }
     }
 
@@ -190,6 +247,18 @@ Describe 'Get-LdoGraphToken and Clear-LdoGraphTokenCache' {
             $script:ctxTenant = 'tenant-b'
             Get-LdoGraphToken -Resource 'https://ctx.test' | Should -Be 'tok-tenant-b'
             Should -Invoke Get-AzAccessToken -Times 2 -Exactly
+        }
+    }
+}
+
+Describe 'Invoke-LdoGraphRequest' {
+
+    It 'keeps the web cmdlet''s debug output, which holds the token, off' {
+        InModuleScope LibreDevOpsHelpers.Graph {
+            Mock Get-LdoGraphToken { 'secret-tok' }
+            Mock Invoke-RestMethod { }
+            Invoke-LdoGraphRequest -Uri 'https://api.test/x' -Debug
+            Should -Invoke Invoke-RestMethod -Times 1 -Exactly -ParameterFilter { $PesterBoundParameters.ContainsKey('Debug') -and -not $PesterBoundParameters['Debug'] }
         }
     }
 }

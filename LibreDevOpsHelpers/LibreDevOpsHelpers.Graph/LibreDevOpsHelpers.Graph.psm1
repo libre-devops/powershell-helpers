@@ -113,8 +113,9 @@ function Invoke-LdoWithRetry {
         Retries the script block on transient failures: any error with no HTTP response
         (transport or DNS), or an HTTP status in RetryStatusCodes. Non-retryable errors
         such as 400 or 403 fail immediately rather than looping, and so does a missing or
-        expired Azure PowerShell sign-in, which waiting cannot fix. Backoff is exponential
-        with a cap and small jitter, and honours a server Retry-After header when present.
+        expired Azure PowerShell sign-in, or one whose app has no permission for the API, which
+        waiting cannot fix. Backoff is exponential with a cap and small jitter, and honours a
+        server Retry-After header when present.
 
     .PARAMETER ScriptBlock
         The work to run. Its return value is passed back to the caller on success.
@@ -185,9 +186,10 @@ function Invoke-LdoWithRetry {
             $detail = Get-LdoGraphErrorDetail -ErrorRecord $err
 
             $hasResponse = $status -gt 0
-            # Az reports a missing or an expired sign-in with no HTTP response, naming the command to run.
-            $needsSignIn = (-not $hasResponse) -and "$($err.Exception.Message)" -match '\bConnect-AzAccount\b'
-            $isRetryable = (-not $needsSignIn) -and ((-not $hasResponse) -or ($RetryStatusCodes -contains $status))
+            # Az reports a missing or an expired sign-in with no HTTP response, naming the command to
+            # run, and Entra an app that has no permission for the API by one of two codes.
+            $refused = (-not $hasResponse) -and "$($err.Exception.Message)" -match '\b(Connect-AzAccount|AADSTS6500[12])\b'
+            $isRetryable = (-not $refused) -and ((-not $hasResponse) -or ($RetryStatusCodes -contains $status))
 
             if (-not $isRetryable -or $attempt -ge $MaxRetries) {
                 Write-LdoLog -Level ERROR -Message "'$OperationName' failed on attempt $attempt of $($MaxRetries): $detail"
@@ -214,6 +216,29 @@ function Invoke-LdoWithRetry {
     }
 }
 
+function Get-LdoGraphConsentMessage {
+    # Internal: what to say when Entra refused a token because the app signed in with has no
+    # permission for the API, or nothing when it refused for another reason. Azure PowerShell says
+    # to sign in again, which is refused the same way, and keeps Entra's own words in the inner
+    # exception. AADSTS65001 is an app nobody has consented to for the API; AADSTS65002 is one of
+    # Microsoft's own apps, which nobody can consent to for it.
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)][System.Management.Automation.ErrorRecord]$ErrorRecord,
+        [Parameter(Mandatory)][string]$Resource
+    )
+
+    for ($exception = $ErrorRecord.Exception; $null -ne $exception; $exception = $exception.InnerException) {
+        if ("$($exception.Message)" -notmatch '\b(?<code>AADSTS6500[12])\b') { continue }
+        $code = $Matches['code']
+        $app = if ("$($exception.Message)" -match "application (with ID )?'(?<id>[0-9a-f-]{36})'") { "the app $($Matches['id'])" } else { 'the app signed in with' }
+        $what = "$app has no permission for $Resource in this tenant ($code). The sign-in itself is fine, and a new one is refused the same way"
+        if ($code -ceq 'AADSTS65002') { return "$($what): sign in with an app of your own that has a permission for that API" }
+        return "$($what): add a permission for that API to the app and have an administrator consent to it, or sign in with an app that has one. To consent yourself, run Connect-AzAccount -AuthScope $Resource"
+    }
+    return ''
+}
+
 function Get-LdoGraphToken {
     <#
     .SYNOPSIS
@@ -224,6 +249,9 @@ function Get-LdoGraphToken {
         of expiry, then transparently re-acquires it. Handles both a plaintext string and a
         SecureString .Token, so it works across Az.Accounts versions (SecureString became
         the default in 5.x). Requires an active Az context.
+
+        When Entra refuses because the app signed in with has no permission for the resource, the
+        error names both and says what to do: signing in again does not help.
 
     .PARAMETER Resource
         The resource URL to request a token for. Defaults to Microsoft Graph.
@@ -267,7 +295,14 @@ function Get-LdoGraphToken {
     $action = if ($Force) { 'Force-refreshing' } else { 'Acquiring' }
     Write-LdoLog -Level INFO -Message "$action access token for $Resource"
 
-    $response = Get-AzAccessToken -ResourceUrl $Resource -ErrorAction Stop
+    try {
+        $response = Get-AzAccessToken -ResourceUrl $Resource -ErrorAction Stop
+    }
+    catch {
+        $message = Get-LdoGraphConsentMessage -ErrorRecord $_ -Resource $Resource
+        if ($message) { throw [System.InvalidOperationException]::new($message, $_.Exception) }
+        throw
+    }
     if (-not $response -or -not $response.Token) {
         throw "Token request for '$Resource' returned no token. Is there an active Az context?"
     }
@@ -397,6 +432,8 @@ function Invoke-LdoGraphRequest {
             Uri = $Uri
             Headers = $requestHeaders
             ErrorAction = 'Stop'
+            # The web cmdlet's debug output holds the token.
+            Debug = $false
         }
         if ($null -ne $Body) {
             if ($Body -is [string] -or $Body -is [byte[]]) { $params['Body'] = $Body }

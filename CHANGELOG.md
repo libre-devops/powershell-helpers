@@ -43,6 +43,10 @@ All notable changes to LibreDevOpsHelpers are recorded here.
 - JSON nested hundreds deep, or broken some 80 levels down, ended the PowerShell session in
   `ConvertFrom-LdoJson` and everything that reads JSON through it. Maps and lists are read to 500
   deep, and deeper is an error that says so.
+- A sign-in whose app has no permission for the API asked for says so, naming both, and fails at
+  once. It said to sign in again, which is refused the same way, or was tried five times.
+- `Invoke-LdoGraphRequest` keeps the web cmdlet's debug output off: it printed the access token
+  when `$DebugPreference` was `Continue`.
 
 ## 3.6.0
 
