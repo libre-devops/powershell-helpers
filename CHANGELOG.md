@@ -4,6 +4,13 @@ All notable changes to LibreDevOpsHelpers are recorded here.
 
 ## Unreleased
 
+### Added
+- A JSON Schema may use `propertyNames` and `dependencies` (key names, or a schema), and `\p{L}` and
+  the other Unicode general categories in a `pattern`, wherever one is read (`Read-LdoJsonSchema`,
+  and `-SchemaPath` on `Test-LdoYaml` and `Test-LdoJson`). A key that is not among those
+  `propertyNames` lists is told with the name meant, as `additionalProperties: false` tells one. A
+  schema that says it is draft 4 is read as draft 7. As the ldo CLI reads them.
+
 ### Changed
 - `Get-LdoDefenderPlan` without a name returns one object per plan. It returned a single object with
   the plans under `value`, so a script that reads `.value` no longer needs to.
@@ -15,6 +22,8 @@ All notable changes to LibreDevOpsHelpers are recorded here.
 - A missing or an expired Azure PowerShell sign-in fails at once. It was tried five times over half
   a minute, as if the network were down.
 - The example for `Get-LdoDefenderSecureScore` reads the score where it is, in `percentage`.
+- A JSON Schema `pattern` counts a character past U+FFFF, such as an emoji, as one character: `^.$`
+  did not match one, as it does in the ldo CLI.
 
 ## 3.6.0
 

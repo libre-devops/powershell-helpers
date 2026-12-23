@@ -1602,13 +1602,17 @@ class LdoJsonPatchChange {
 # required, properties, patternProperties, additionalProperties, items (one schema for every
 # item), minItems, maxItems, uniqueItems, minLength, maxLength, pattern, minimum, maximum,
 # exclusiveMinimum, exclusiveMaximum, multipleOf (a whole number), minProperties,
-# maxProperties, allOf, anyOf, oneOf, not, if, then, else, $ref within the schema ($defs or
-# definitions), and deprecated, a warning. A $ref sits beside its siblings, as in later drafts.
+# maxProperties, propertyNames, dependencies (key names or a schema), allOf, anyOf, oneOf, not,
+# if, then, else, $ref within the schema ($defs or definitions), and deprecated, a warning. A
+# $ref sits beside its siblings, as in later drafts.
 # A schema using what it cannot check is refused, naming the keyword and where it is written,
 # even when a $ref led there: a $ref to another file or a URL (nothing is fetched),
 # unevaluatedProperties, prefixItems and the like. additionalItems beside an items that is not a
 # list has no effect, so it is passed over.
-# A pattern is read as ECMA 262 reads it: \d is 0 to 9 only, and $ is the end of the text.
+# A schema that says it is draft 4 is read as draft 7 all the same: Microsoft's Copilot schemas
+# say draft 4 and use const and propertyNames, which it does not have.
+# A pattern is read as ECMA 262 reads it: \d is 0 to 9 only, $ is the end of the text, and \p{L}
+# the characters of a Unicode general category.
 #
 # A value that is none of those an enum lists names them, text listed in several cases (None and
 # none) once, and the one meant when one is close. Where a value may take several forms (anyOf,
@@ -1651,23 +1655,26 @@ class LdoJsonSchema {
     # A JSON Schema, checked once for what it uses, to check documents against.
 
     # What each keyword holds, for checking a schema before it is used.
-    static [string[]]$Schemas = @('additionalProperties', 'items', 'not', 'if', 'then', 'else')
+    static [string[]]$Schemas = @('additionalProperties', 'items', 'not', 'if', 'then', 'else', 'propertyNames')
     static [string[]]$SchemaMaps = @('properties', 'patternProperties', '$defs', 'definitions')
     static [string[]]$SchemaLists = @('allOf', 'anyOf', 'oneOf')
     static [string[]]$Counts = @('minItems', 'maxItems', 'minLength', 'maxLength', 'minProperties', 'maxProperties')
     static [string[]]$Limits = @('minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum')
     static [string[]]$Flags = @('uniqueItems', 'deprecated')
-    static [string[]]$Others = @('$ref', 'type', 'enum', 'const', 'required', 'pattern', 'multipleOf')
+    static [string[]]$Others = @('$ref', 'type', 'enum', 'const', 'required', 'pattern', 'multipleOf', 'dependencies')
     # Keywords that change what is valid, which this does not check.
     static [string[]]$Refused = @('unevaluatedProperties', 'unevaluatedItems', 'prefixItems', 'additionalItems',
-        'contains', 'minContains', 'maxContains', 'propertyNames', 'dependentRequired', 'dependentSchemas',
-        'dependencies', '$dynamicRef', '$dynamicAnchor', '$recursiveRef', '$recursiveAnchor')
+        'contains', 'minContains', 'maxContains', 'dependentRequired', 'dependentSchemas',
+        '$dynamicRef', '$dynamicAnchor', '$recursiveRef', '$recursiveAnchor')
     static [string]$RefusedHint = "this checks draft 7's keywords, and those later drafts share with it; check the files with a tool that reads the whole of the schema's draft"
     # The types, as a message names them, in the order a refusal lists them.
     static [string[]]$TypeNames = @('string', 'integer', 'number', 'boolean', 'null', 'object', 'array')
     static [string[]]$TypeWords = @('text', 'a whole number', 'a number', 'true or false', 'null', 'a map', 'a list')
     # What a $ref names when it names nothing.
     static [object]$Nothing = [object]::new()
+    # The Unicode general categories, in the order .NET numbers them.
+    static [string[]]$Categories = @('Lu', 'Ll', 'Lt', 'Lm', 'Lo', 'Mn', 'Mc', 'Me', 'Nd', 'Nl', 'No', 'Zs', 'Zl', 'Zp', 'Cc',
+        'Cf', 'Cs', 'Co', 'Pc', 'Pd', 'Ps', 'Pe', 'Pi', 'Pf', 'Po', 'Sm', 'Sc', 'Sk', 'So', 'Cn')
 
     [string]$Name
     [object]$Root
@@ -1694,9 +1701,18 @@ class LdoJsonSchema {
         return $this.Target($ref, '')
     }
 
-    # Whether a pattern, already read, matches somewhere in the text.
+    # Whether a pattern, already read, matches somewhere in the text. .NET counts a character past
+    # U+FFFF as two, so when the text has one, each character from U+E000 up, in the text and in the
+    # pattern, is stood in for by a private one, in the same order: one character for one, as ECMA
+    # 262 and Python count them.
     [bool] Search([string]$pattern, [string]$text) {
-        return $this.Patterns[$pattern].IsMatch($text)
+        if ($text -cnotmatch '[\uD800-\uDBFF][\uDC00-\uDFFF]') { return $this.Patterns[$pattern].IsMatch($text) }
+        $points = [System.Collections.Generic.SortedSet[int]]::new()
+        foreach ($point in [LdoJsonSchema]::CodePoints($text + $pattern)) { if ($point -ge 0xE000) { [void]$points.Add($point) } }
+        $standIns = [System.Collections.Generic.Dictionary[int, char]]::new()
+        foreach ($point in $points) { $standIns[$point] = [char](0xE000 + $standIns.Count) }
+        $written = [LdoJsonSchema]::DotNetPattern([LdoJsonSchema]::StoodIn($pattern, $standIns), $standIns)
+        return [regex]::IsMatch([LdoJsonSchema]::StoodIn($text, $standIns), $written, [System.Text.RegularExpressions.RegexOptions]::ECMAScript)
     }
 
     # Checking the schema -----------------------------------------------------------------------
@@ -1787,6 +1803,7 @@ class LdoJsonSchema {
                 if ($names) { foreach ($entry in $value) { if ($entry -isnot [string]) { $names = $false } } }
                 if (-not $names) { throw $this.Refuse('required that is not a list of key names', $where, '') }
             }
+            'dependencies' { $this.Dependencies($value, $where) }
             'pattern' {
                 if ($value -isnot [string]) { throw $this.Refuse('a pattern that is not text', $where, '') }
                 $this.Pattern($value, $where)
@@ -1795,6 +1812,22 @@ class LdoJsonSchema {
                 if (-not [LdoJsonSchema]::IsWhole($value) -or $value -lt 1) {
                     throw $this.Refuse('a multipleOf that is not a whole number above 0, which this does not check', $where, [LdoJsonSchema]::RefusedHint)
                 }
+            }
+        }
+    }
+
+    # Each key's dependency: the names of the keys it needs, or a schema the map meets when it has
+    # the key.
+    [void] Dependencies([object]$value, [string]$where) {
+        if ($value -isnot [System.Collections.IDictionary]) { throw $this.Refuse('dependencies that is not a map', $where, '') }
+        foreach ($key in @($value.get_Keys())) {
+            $at = "$where/$([LdoJsonSchema]::Escaped([string]$key))"
+            if ($value[$key] -isnot [System.Collections.IList]) {
+                $this.Walk($value[$key], $at)
+                continue
+            }
+            foreach ($entry in $value[$key]) {
+                if ($entry -isnot [string]) { throw $this.Refuse('a dependency that is not a list of key names', $at, '') }
             }
         }
     }
@@ -1814,7 +1847,7 @@ class LdoJsonSchema {
     [void] Pattern([string]$pattern, [string]$where) {
         if ($this.Patterns.ContainsKey($pattern)) { return }
         try {
-            $this.Patterns[$pattern] = [regex]::new([LdoJsonSchema]::DotNetPattern($pattern), [System.Text.RegularExpressions.RegexOptions]::ECMAScript)
+            $this.Patterns[$pattern] = [regex]::new([LdoJsonSchema]::DotNetPattern($pattern, $null), [System.Text.RegularExpressions.RegexOptions]::ECMAScript)
         }
         catch {
             throw $this.Refuse("the pattern $pattern, which cannot be read as a regular expression here", $where, '')
@@ -1866,16 +1899,21 @@ class LdoJsonSchema {
     }
 
     # An ECMA 262 pattern as .NET's ECMAScript mode reads it alike: $ the end of the text (.NET's
-    # also matches before a final line break).
-    static [string] DotNetPattern([string]$pattern) {
+    # also matches before a final line break), and \p{L} the characters of a Unicode general
+    # category, those that private characters stand in for with them.
+    static [string] DotNetPattern([string]$pattern, [System.Collections.Generic.Dictionary[int, char]]$standIns) {
         $written = [System.Text.StringBuilder]::new()
         $inClass = $false
         $at = 0
         while ($at -lt $pattern.Length) {
             $char = $pattern[$at]
             if ($char -ceq [char]'\' -and $at + 1 -lt $pattern.Length) {
-                [void]$written.Append($pattern, $at, 2)
-                $at += 2
+                $length = 2
+                if ([char]::ToLowerInvariant($pattern[$at + 1]) -ceq [char]'p') {
+                    $length = [LdoJsonSchema]::Category($pattern, $at, $inClass, $standIns, $written)
+                }
+                else { [void]$written.Append($pattern, $at, 2) }
+                $at += $length
                 continue
             }
             if ($inClass) { $inClass = $char -cne [char]']' }
@@ -1887,6 +1925,39 @@ class LdoJsonSchema {
             }
             [void]$written.Append($char)
             $at++
+        }
+        return $written.ToString()
+    }
+
+    # Write the \p{L} or \P{L} at an offset of a pattern, and give its length. Throws for what is not
+    # a general category's name, and for \P inside a class, which the ldo CLI does not read either.
+    static [int] Category([string]$pattern, [int]$at, [bool]$inClass, [System.Collections.Generic.Dictionary[int, char]]$standIns, [System.Text.StringBuilder]$written) {
+        $found = [regex]::Match($pattern.Substring($at), '\A\\([pP])\{([A-Z][a-z]?)\}')
+        $asked = $found.Groups[2].Value
+        $known = $false
+        foreach ($category in [LdoJsonSchema]::Categories) { if ($found.Success -and $category.StartsWith($asked, [System.StringComparison]::Ordinal)) { $known = $true } }
+        $negated = $found.Groups[1].Value -ceq 'P'
+        if (-not $known -or ($negated -and $inClass)) { throw [System.FormatException]::new('not a Unicode general category') }
+        $members = "\p{$asked}"
+        if ($null -ne $standIns) {
+            # The stand-ins are private characters, and no other is left in the text: \uF8FF is none.
+            if ($asked -ceq 'Co') { $members = '\uF8FF' }
+            elseif ($asked -ceq 'C') { $members = '\p{Cc}\p{Cf}\p{Cs}\p{Cn}' }
+            foreach ($point in $standIns.Keys) {
+                $category = [LdoJsonSchema]::Categories[[int][System.Globalization.CharUnicodeInfo]::GetUnicodeCategory([int]$point)]
+                if ($category.StartsWith($asked, [System.StringComparison]::Ordinal)) { $members += $standIns[$point] }
+            }
+        }
+        if (-not $inClass) { $members = "[$(if ($negated) { '^' })$members]" }
+        [void]$written.Append($members)
+        return $found.Length
+    }
+
+    # Text with each character that has a stand-in replaced by it.
+    static [string] StoodIn([string]$text, [System.Collections.Generic.Dictionary[int, char]]$standIns) {
+        $written = [System.Text.StringBuilder]::new()
+        foreach ($point in [LdoJsonSchema]::CodePoints($text)) {
+            if ($standIns.ContainsKey($point)) { [void]$written.Append($standIns[$point]) } else { [void]$written.Append([char]$point) }
         }
         return $written.ToString()
     }
@@ -2256,10 +2327,57 @@ class LdoJsonSchemaChecker {
         foreach ($name in @($properties.get_Keys())) {
             if ($value.Contains($name)) { $found.AddRange($this.Problems($properties[$name], $value[$name], [LdoJsonSchema]::Extended($path, [string]$name))) }
         }
+        $unknown = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
         foreach ($key in @($value.get_Keys())) {
-            $found.AddRange($this.OtherKey($node, [string]$key, $value[$key], $path))
+            $others = $this.OtherKey($node, [string]$key, $value[$key], $path)
+            foreach ($problem in $others) { if ($problem.Rule -ceq 'schema-unknown-key') { [void]$unknown.Add([string]$key) } }
+            $found.AddRange($others)
         }
+        if ($node.Contains('propertyNames')) {
+            foreach ($key in @($value.get_Keys())) {
+                if (-not $unknown.Contains([string]$key)) { $found.AddRange($this.KeyName($node['propertyNames'], [string]$key, $path)) }
+            }
+        }
+        if ($node.Contains('dependencies')) { $found.AddRange($this.Dependencies($node['dependencies'], $value, $path)) }
         $found.AddRange([LdoJsonSchemaChecker]::Size($node, $value.get_Count(), 'key', 'Properties', $path))
+    }
+
+    # What a key's name breaks of propertyNames: a key not among those it lists, when it lists them
+    # (as Microsoft's schemas do in place of additionalProperties), or else what the name breaks of
+    # it, placed at the key.
+    [LdoJsonSchemaProblem[]] KeyName([object]$names, [string]$key, [object[]]$path) {
+        $listed = $this.FixedTo($names)
+        if ($null -ne $listed) {
+            $texts = [System.Collections.Generic.List[string]]::new()
+            foreach ($name in $listed) {
+                if ([LdoJsonSchema]::Same($key, $name)) { return [LdoJsonSchemaProblem[]]@() }
+                if ($name -is [string]) { $texts.Add($name) }
+            }
+            return [LdoJsonSchemaProblem[]]@([LdoJsonSchemaChecker]::UnknownKey($key, $texts.ToArray(), [string[]]@(), $path))
+        }
+        $found = $this.Problems($names, $key, [LdoJsonSchema]::Extended($path, $key))
+        foreach ($problem in $found) { $problem.Key = $true }
+        return $found
+    }
+
+    # What a map breaks of dependencies: for each key it has, the keys that key needs, or the schema
+    # the map must then meet.
+    [LdoJsonSchemaProblem[]] Dependencies([System.Collections.IDictionary]$dependencies, [System.Collections.IDictionary]$value, [object[]]$path) {
+        $found = [System.Collections.Generic.List[LdoJsonSchemaProblem]]::new()
+        foreach ($name in @($dependencies.get_Keys())) {
+            if (-not $value.Contains($name)) { continue }
+            $needs = $dependencies[$name]
+            if ($needs -isnot [System.Collections.IList]) {
+                $found.AddRange($this.Problems($needs, $value, $path))
+                continue
+            }
+            foreach ($other in $needs) {
+                if (-not $value.Contains($other)) {
+                    $found.Add([LdoJsonSchemaChecker]::Problem([LdoJsonSchema]::Extended($path, [string]$name), 'schema-dependencies', "needs $other beside it", $true, 'error'))
+                }
+            }
+        }
+        return $found.ToArray()
     }
 
     # A keyword's map of schemas, or an empty one.
@@ -2949,10 +3067,11 @@ function Read-LdoJsonSchema {
         7's keywords, and those later drafts share with it: type, enum, const, required,
         properties, patternProperties, additionalProperties, items, minItems, maxItems,
         uniqueItems, minLength, maxLength, pattern, minimum, maximum, exclusiveMinimum,
-        exclusiveMaximum, multipleOf (a whole number), minProperties, maxProperties, allOf,
-        anyOf, oneOf, not, if, then, else, $ref to $defs or definitions in the same file, and
-        deprecated (a warning). A pattern is read as JSON Schema writes them (ECMA 262's): \d
-        is 0 to 9 only, and $ is the end of the text.
+        exclusiveMaximum, multipleOf (a whole number), minProperties, maxProperties,
+        propertyNames, dependencies, allOf, anyOf, oneOf, not, if, then, else, $ref to $defs or
+        definitions in the same file, and deprecated (a warning). A pattern is read as JSON
+        Schema writes them (ECMA 262's): \d is 0 to 9 only, $ is the end of the text, and \p{L}
+        is a Unicode general category. A schema that says it is draft 4 is read as draft 7.
 
         A schema using what it cannot check is refused, naming the keyword and where it is,
         rather than half checked: a $ref to another file or a URL (nothing is fetched: copy what

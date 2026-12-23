@@ -448,6 +448,80 @@ Describe 'Checking against a JSON Schema' {
         $passes = -not (Get-SchemaMessage "{`"pattern`": `"$Pattern`"}" $Text)
         $passes | Should -Be $Matches
     }
+
+    It 'reads a Unicode category as the characters in it: <Pattern> and <Text>' -ForEach @(
+        @{ Pattern = '^[\\p{L}][\\p{L}0-9._]*$'; Text = '"\u00e91.x"'; Matches = $true }
+        @{ Pattern = '^[\\p{L}][\\p{L}0-9._]*$'; Text = '"1x"'; Matches = $false }
+        @{ Pattern = '^[\\p{L}][\\p{L}0-9._]*$'; Text = '"ab-"'; Matches = $false }
+        @{ Pattern = '^\\p{Lu}+$'; Text = '"\u00c9A"'; Matches = $true }
+        @{ Pattern = '^\\p{Lu}+$'; Text = '"\u00c9a"'; Matches = $false }
+        @{ Pattern = '^\\P{L}+$'; Text = '"12"'; Matches = $true }
+        @{ Pattern = '^\\P{L}+$'; Text = '"1a"'; Matches = $false }
+    ) {
+        $passes = -not (Get-SchemaMessage "{`"pattern`": `"$Pattern`"}" $Text)
+        $passes | Should -Be $Matches
+    }
+
+    # A letter past U+FFFF (U+1D49C) and an emoji (U+1F600), each one character and not two.
+    It 'counts a character past U+FFFF as one: <Pattern> and <Text>' -ForEach @(
+        @{ Pattern = '^\\p{L}$'; Text = '"\ud835\udc9c"'; Matches = $true }
+        @{ Pattern = '^[\\p{Lu}x]{2}$'; Text = '"x\ud835\udc9c"'; Matches = $true }
+        @{ Pattern = '^\\p{L}$'; Text = '"\ud83d\ude00"'; Matches = $false }
+        @{ Pattern = '^\\P{L}$'; Text = '"\ud83d\ude00"'; Matches = $true }
+        @{ Pattern = '^\\P{L}$'; Text = '"\ud835\udc9c"'; Matches = $false }
+        @{ Pattern = '\\p{C}'; Text = '"\ud83d\ude00"'; Matches = $false }
+        @{ Pattern = '^\\p{Co}$'; Text = '"\udbc0\udc00"'; Matches = $true }
+        @{ Pattern = '\\p{Co}'; Text = '"\ud83d\ude00"'; Matches = $false }
+        @{ Pattern = '^.$'; Text = '"\ud83d\ude00"'; Matches = $true }
+        @{ Pattern = '^\ue000[^\ue000]$'; Text = '"\ue000\ud83d\ude00"'; Matches = $true }
+    ) {
+        $passes = -not (Get-SchemaMessage "{`"pattern`": `"$Pattern`"}" $Text)
+        $passes | Should -Be $Matches
+    }
+
+    It 'refuses what is not a Unicode category, or \P in a class: <_>' -ForEach @('[\\P{L}]', '\\p{Q}', '\\p{Lq}', '\\p{IsGreek}', '\\p{l}', '\\pL', '\\p') {
+        Get-ThrownMessage { Read-LdoJsonSchema -Content "{`"pattern`": `"$_`"}" } | Should -BeLike '*, which cannot be read as a regular expression here (#/pattern)'
+    }
+
+    It 'names a misspelt key by the names propertyNames lists' {
+        $schema = '{"type": "object", "properties": {"name": {"type": "string"}, "version": {"const": "v1.9"}},
+            "propertyNames": {"enum": ["name", "version", "$schema"]}}'
+        Get-SchemaMessage $schema '{"name": "x", "versoin": "v1.9"}' | Should -BeExactly 'versoin: not a key here: did you mean version?'
+        Get-SchemaMessage $schema '{"name": "x", "version": "v1.9", "$schema": "s"}' | Should -BeNullOrEmpty
+    }
+
+    It 'reads the names propertyNames lists through a reference' {
+        $schema = '{"definitions": {"keys": {"enum": ["aa", "bb"]}}, "propertyNames": {"$ref": "#/definitions/keys"}}'
+        Get-SchemaMessage $schema '{"aa": 1, "cc": 2}' | Should -BeExactly 'cc: not a key here (the keys here are aa and bb)'
+    }
+
+    It 'checks each name by any other propertyNames, placed at its key' {
+        $schema = Read-LdoJsonSchema -Content '{"propertyNames": {"pattern": "^[a-z]+$", "maxLength": 3}}'
+        $problems = @($schema.Check((ConvertFrom-LdoJson -Content '{"ok": 1, "Bad": 2, "long": 3}')))
+        @($problems | ForEach-Object { "$($_.Path -join '/') $($_.Key) $($_.Rule)" }) | Should -BeExactly @('Bad True schema-pattern', 'long True schema-length')
+    }
+
+    It 'tells a key additionalProperties refuses once' {
+        @(Get-SchemaMessage '{"properties": {"a": {}}, "additionalProperties": false, "propertyNames": {"enum": ["a"]}}' '{"b": 1}').Count | Should -Be 1
+    }
+
+    It 'reads dependencies as key names or a schema: <Value>' -ForEach @(
+        @{ Value = '{"a": 1, "b": 2}'; Message = $null }
+        @{ Value = '{"b": 2}'; Message = $null }
+        @{ Value = '{"a": 1}'; Message = 'a: needs b beside it' }
+        @{ Value = '{"c": "x"}'; Message = 'c: should be a number, but is the text x' }
+        @{ Value = '{"c": 1}'; Message = $null }
+    ) {
+        Get-SchemaMessage '{"dependencies": {"a": ["b"], "c": {"properties": {"c": {"type": "number"}}}}}' $Value | Should -BeExactly $Message
+    }
+
+    It 'refuses dependencies it cannot read: <Text>' -ForEach @(
+        @{ Text = '["a"]'; Message = 'cannot use the schema content: dependencies that is not a map (#/dependencies)' }
+        @{ Text = '{"a": ["b", 1]}'; Message = 'cannot use the schema content: a dependency that is not a list of key names (#/dependencies/a)' }
+        @{ Text = '{"a": 1}'; Message = 'cannot use the schema content: not a schema (a map, or true or false) (#/dependencies/a)' }
+    ) {
+        Get-ThrownMessage { Read-LdoJsonSchema -Content "{`"dependencies`": $Text}" } | Should -BeExactly $Message
+    }
 }
 
 Describe 'Test-LdoJson -SchemaPath' {
