@@ -188,20 +188,22 @@ function Read-LdoHclBody {
 }
 
 function Get-LdoTfPolicyFile {
-    # Internal. The files under a folder with a given ending, leaving out hidden folders such as
-    # .terraform and .git, which Windows would list. Linked folders are not followed, because what
-    # is in them belongs somewhere else; -Link gives those instead.
-    param([string]$Path, [string]$Ending, [switch]$Link)
+    # Internal. The files under some folders with a given ending, each once, leaving out hidden
+    # folders such as .terraform and .git, which Windows would list. Linked folders are not followed,
+    # because what is in them belongs somewhere else; -Link gives those instead.
+    param([string[]]$Path, [string]$Ending, [switch]$Link)
 
-    $root = (Resolve-Path -LiteralPath $Path).ProviderPath
-    $found = if ($Link) { Get-ChildItem -LiteralPath $root -Recurse -Directory -Attributes ReparsePoint }
-    else { Get-ChildItem -LiteralPath $root -Recurse -File }
-    $found | Where-Object Name -CLike "*$Ending" |
-        Where-Object {
-            $inside = [System.IO.Path]::GetRelativePath($root, (Split-Path -Path $_.FullName -Parent))
-            -not ($inside -split '[\\/]' | Where-Object { $_.Length -gt 1 -and $_.StartsWith('.') -and $_ -ne '..' })
-        } |
-        Sort-Object FullName
+    $found = foreach ($root in (Resolve-Path -LiteralPath $Path).ProviderPath) {
+        $(if ($Link) { Get-ChildItem -LiteralPath $root -Recurse -Directory -Attributes ReparsePoint }
+            else { Get-ChildItem -LiteralPath $root -Recurse -File }) |
+            Where-Object Name -CLike "*$Ending" |
+            Where-Object {
+                $inside = [System.IO.Path]::GetRelativePath($root, (Split-Path -Path $_.FullName -Parent))
+                -not ($inside -split '[\\/]' | Where-Object { $_.Length -gt 1 -and $_.StartsWith('.') -and $_ -ne '..' })
+            }
+    }
+    # On Linux two files can have names that differ only in capitals.
+    $found | Sort-Object FullName -Unique -CaseSensitive:$IsLinux
 }
 
 function Get-LdoTfPolicyFolder {
@@ -438,8 +440,8 @@ function Get-LdoTfPolicyFault {
     }
     $named = {
         # A block with no label is an error of its own, which tfpolicy gives.
-        param([string]$Kind, [string]$Name, [int]$At)
-        if ($Name -and $Name -cnotmatch '^[a-z][a-z0-9]*(_[a-z0-9]+)*$') { & $fault 'name_not_snake_case' $At "$Kind '$Name' is not in snake_case" }
+        param([string]$Kind, [object]$Name, [int]$At)
+        if ($null -ne $Name -and $Name -cnotmatch '^[a-z][a-z0-9]*(_[a-z0-9]+)*$') { & $fault 'name_not_snake_case' $At "$Kind '$Name' is not in snake_case" }
     }
 
     # The locals of the whole file and those of one policy are named alike.
@@ -782,14 +784,13 @@ function Invoke-LdoTfPolicyLint {
     }
     $null = Get-LdoTfPolicyFolder -Path $PolicyPath
     $root = Get-LdoTfPolicyRoot -PolicyPath $PolicyPath -TestPath $TestPath
-    foreach ($link in $root.Policies, $root.Tests | ForEach-Object { Get-LdoTfPolicyFile -Path $_ -Link } | Sort-Object FullName -Unique) {
+    foreach ($link in Get-LdoTfPolicyFile -Path $root.Policies, $root.Tests -Link) {
         Write-LdoLog -Level WARN -Message "$($link.FullName) is a link, which is not followed, so nothing in it is checked."
     }
-    $files = $root.Policies, $root.Tests | ForEach-Object { Get-LdoTfPolicyFile -Path $_ -Ending '' } |
-        Where-Object Name -Match '\.(tf)?polic[\w-]*(\.tests?)?\.(hcl|json|tf\b)' |
-        Sort-Object FullName -Unique
+    $files = Get-LdoTfPolicyFile -Path $root.Policies, $root.Tests |
+        Where-Object Name -Match '\.(tf)?polic[\w-]*(\.tests?)?\.(hcl|json|tf\b)'
 
-    $results = foreach ($group in $files | Group-Object DirectoryName) {
+    $results = foreach ($group in $files | Group-Object DirectoryName -CaseSensitive:$IsLinux) {
         $broken = @(foreach ($file in $group.Group) {
                 if ($file.Name -cnotmatch '\.(policy|policytest)\.hcl$') {
                     $why = if ($file.Name -cmatch '\.(policy|policytest)\.json$') { 'write it in HCL, because tfpolicy reads it but these checks do not' }
@@ -887,15 +888,18 @@ function Invoke-LdoTfPolicyTest {
     # A pipeline that gives nothing gives $null, so it is wrapped before anything is added to it.
     $common = @("--evaluation-stage=$EvaluationStage") + @($ExtraArgs | Where-Object { $_ })
 
-    $used = @()
+    # The folders that hold tests, and those of them that policies use. On Linux two folders can have
+    # names that differ only in capitals.
+    $same = if ($IsLinux) { [System.StringComparer]::Ordinal } else { [System.StringComparer]::OrdinalIgnoreCase }
+    $tested = [System.Collections.Generic.HashSet[string]]::new($same)
+    $used = [System.Collections.Generic.HashSet[string]]::new($same)
+    foreach ($file in Get-LdoTfPolicyFile -Path $root.Tests -Ending '.policytest.hcl') { $null = $tested.Add($file.DirectoryName) }
     $results = foreach ($folder in $folders) {
         $tests = [System.IO.Path]::GetFullPath([System.IO.Path]::GetRelativePath($root.Policies, $folder), $root.Tests)
-        $used += $tests
+        $null = $used.Add($tests)
         $result = [pscustomobject]@{ Folder = $folder; Problem = ''; Warning = $false; Summary = 'tests pass, and prove every policy'; Text = '' }
 
-        $hasTests = (Test-Path -LiteralPath $tests -PathType Container) -and
-        @(Get-ChildItem -LiteralPath $tests -File -Filter '*.policytest.hcl').Count -gt 0
-        if (-not $hasTests) {
+        if (-not $tested.Contains($tests)) {
             $result.Problem = 'the policies have no tests (files ending .policytest.hcl)'
             $result.Warning = [bool]$AllowUntested
             $result
@@ -929,8 +933,8 @@ function Invoke-LdoTfPolicyTest {
         $result
     }
 
-    $stray = @($root.Policies, $root.Tests | ForEach-Object { Get-LdoTfPolicyFile -Path $_ -Ending '.policytest.hcl' } |
-            Where-Object { $_.DirectoryName -notin $used } | Sort-Object FullName -Unique)
+    $stray = @(Get-LdoTfPolicyFile -Path $root.Policies, $root.Tests -Ending '.policytest.hcl' |
+            Where-Object { -not $used.Contains($_.DirectoryName) })
     if ($stray.Count -gt 0) {
         $results = @($results) + [pscustomobject]@{
             Folder = $root.Tests
@@ -989,8 +993,8 @@ function Format-LdoTfPolicy {
 
     $null = Get-LdoTfPolicyFolder -Path $PolicyPath
     $root = Get-LdoTfPolicyRoot -PolicyPath $PolicyPath -TestPath $TestPath
-    $files = @($root.Policies, $root.Tests | ForEach-Object { Get-LdoTfPolicyFile -Path $_ -Ending '.hcl' } |
-            Where-Object Name -CMatch '\.(policy|policytest)\.hcl$' | Sort-Object FullName -Unique)
+    $files = @(Get-LdoTfPolicyFile -Path $root.Policies, $root.Tests -Ending '.hcl' |
+            Where-Object Name -CMatch '\.(policy|policytest)\.hcl$')
     Assert-LdoCommand -Name 'terraform'
 
     # terraform fmt takes only files with the endings it knows, so each is formatted in a copy
@@ -998,23 +1002,28 @@ function Format-LdoTfPolicy {
     $work = Join-Path ([System.IO.Path]::GetTempPath()) ("ldo-tfpolicy-" + [guid]::NewGuid())
     New-Item -ItemType Directory -Path $work | Out-Null
     try {
-        $copies = [ordered]@{}
-        foreach ($file in $files) {
-            $folder = Join-Path $work "$($copies.Count)"
+        $copies = foreach ($file in $files) {
+            $folder = Join-Path $work "$($files.IndexOf($file))"
             New-Item -ItemType Directory -Path $folder | Out-Null
-            $copies[$file.FullName] = Join-Path $folder "$($file.Name).tf"
-            Copy-Item -LiteralPath $file.FullName -Destination $copies[$file.FullName]
-            (Get-Item -LiteralPath $copies[$file.FullName]).IsReadOnly = $false
+            $copy = Join-Path $folder "$($file.Name).tf"
+            Copy-Item -LiteralPath $file.FullName -Destination $copy
+            (Get-Item -LiteralPath $copy).IsReadOnly = $false
+            [pscustomobject]@{ File = $file.FullName; Copy = $copy }
         }
-        & terraform fmt -list=false -recursive $work
+        # terraform works out the way to the copies from PWD, which leads astray when the shell came
+        # here through a link. Without PWD it asks the system where it is.
+        $shellFolder = $env:PWD
+        $env:PWD = $null
+        try { & terraform fmt -list=false -recursive $work }
+        finally { $env:PWD = $shellFolder }
         $unreadable = $LASTEXITCODE -ne 0
         if ($unreadable -and -not $Check) { Assert-LdoLastExitCode -Operation 'terraform fmt' }
 
-        $changed = @(foreach ($path in $copies.Keys) {
-                $text = [System.IO.File]::ReadAllText($copies[$path])
-                if ($text -cne [System.IO.File]::ReadAllText($path)) {
-                    if (-not $Check) { [System.IO.File]::WriteAllText($path, $text) }
-                    $path
+        $changed = @(foreach ($one in $copies) {
+                $text = [System.IO.File]::ReadAllText($one.Copy)
+                if ($text -cne [System.IO.File]::ReadAllText($one.File)) {
+                    if (-not $Check) { [System.IO.File]::WriteAllText($one.File, $text) }
+                    $one.File
                 }
             })
     }

@@ -210,6 +210,18 @@ Describe 'Running tfpolicy over folders' {
         Should -Invoke -ModuleName LibreDevOpsHelpers.TfPolicy Write-LdoLog -Times 2 -Exactly -ParameterFilter { $Level -eq 'WARN' }
     }
 
+    It 'does not run the tests in a linked folder' -Skip:$IsWindows {
+        $root = New-PolicyFolder @{ 'policies/net/a.policy.hcl' = ''; 'tests/a.txt' = ''; 'shared/a.policytest.hcl' = '' }
+        New-Item -ItemType SymbolicLink -Path "$root/tests/net" -Target "$root/shared" | Out-Null
+        { Invoke-InModule Invoke-LdoTfPolicyTest @{ PolicyPath = "$root/policies"; TestPath = "$root/tests" } } | Should -Throw '*have no tests*'
+        Should -Invoke -ModuleName LibreDevOpsHelpers.TfPolicy Invoke-LdoTfPolicyCommand -Times 0 -Exactly
+    }
+
+    It 'takes net and Net for two folders where they are two' -Skip:(-not $IsLinux) {
+        $root = New-PolicyFolder @{ 'policies/net/a.policy.hcl' = ''; 'tests/Net/a.policytest.hcl' = '' }
+        { Invoke-InModule Invoke-LdoTfPolicyTest @{ PolicyPath = "$root/policies"; TestPath = "$root/tests" } } | Should -Throw '*have no tests*1 test file(s) belong to no policies*'
+    }
+
     It 'works from a drive of PowerShell''s own' {
         $root = New-PolicyFolder @{ 'policies/a.policy.hcl' = ''; 'tests/a.policytest.hcl' = '' }
         $null = New-PSDrive -Name ldopolicy -PSProvider FileSystem -Root $root -Scope Global
@@ -498,6 +510,26 @@ Describe 'Format-LdoTfPolicy' {
         { Invoke-InModule Format-LdoTfPolicy @{ PolicyPath = $root; Check = $true; SoftFail = $true } } | Should -Not -Throw
         { Invoke-InModule Format-LdoTfPolicy @{ PolicyPath = $root } } | Should -Throw '*terraform fmt*'
         [System.IO.File]::ReadAllText("$root/a.policy.hcl") | Should -BeExactly "a = `"open`n"
+    }
+
+    It 'does not hand terraform the PWD of the shell, which may be a link' {
+        $root = New-PolicyFolder @{ 'a.policy.hcl' = "a = 1`n" }
+        Mock -ModuleName LibreDevOpsHelpers.TfPolicy terraform { $global:LASTEXITCODE = [int](Test-Path env:PWD) }
+        $before = $env:PWD
+        try {
+            $env:PWD = '/a/link'
+            { Invoke-InModule Format-LdoTfPolicy @{ PolicyPath = $root; Check = $true } } | Should -Not -Throw
+            $env:PWD | Should -BeExactly '/a/link'
+        }
+        finally { $env:PWD = $before }
+    }
+
+    It 'formats both of two files whose names differ only in capitals' -Skip:(-not $IsLinux) {
+        $root = Join-Path $TestDrive ([guid]::NewGuid())
+        New-Item -ItemType Directory -Path $root | Out-Null
+        'a.policy.hcl', 'A.policy.hcl' | ForEach-Object { [System.IO.File]::WriteAllText("$root/$_", "  a = 1`n") }
+        Format-LdoTfPolicy -PolicyPath $root
+        'a.policy.hcl', 'A.policy.hcl' | ForEach-Object { [System.IO.File]::ReadAllText("$root/$_") } | Should -Be "a = 1`n", "a = 1`n"
     }
 
     It 'formats tests kept in a folder of their own, and no other folder' {

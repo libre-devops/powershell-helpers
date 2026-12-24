@@ -2,6 +2,17 @@
 
 All notable changes to LibreDevOpsHelpers are recorded here.
 
+## Unreleased
+
+### Fixed
+- `Format-LdoTfPolicy` works when the shell came to the folder through a link. It said that
+  `terraform fmt` could not read every file.
+- The Terraform policy commands check every file and folder on Linux, where two names may differ only
+  in capitals. One of the two was passed over.
+- `Invoke-LdoTfPolicyTest` does not run tests in a linked folder, which `Invoke-LdoTfPolicyLint` says
+  is not checked.
+- `Invoke-LdoTfPolicyLint` reports an empty name, such as `input ""`.
+
 ## 3.8.0
 
 ### Added

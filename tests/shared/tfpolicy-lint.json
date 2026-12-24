@@ -340,6 +340,22 @@
       "findings": []
     },
     {
+      "name": "an input with an empty name",
+      "files": {
+        "modules.policy.hcl": "module_policy \"registry.terraform.io/libre-devops/storage-account/azurerm\" \"version_pinned\" {\n  enforcement_level = \"advisory\"\n\n  enforce {\n    condition     = meta.version != null\n    error_message = \"Give the storage account module a version.\"\n  }\n}\n",
+        "faulty.policy.hcl": "input \"\" {\n  type        = string\n  description = \"Where.\"\n  default     = \"uksouth\"\n}\n"
+      },
+      "policies": ".",
+      "findings": [
+        {
+          "file": "faulty.policy.hcl",
+          "line": 1,
+          "rule": "name_not_snake_case",
+          "message": "input '' is not in snake_case"
+        }
+      ]
+    },
+    {
       "name": "a local that is not in snake_case",
       "files": {
         "modules.policy.hcl": "module_policy \"registry.terraform.io/libre-devops/storage-account/azurerm\" \"version_pinned\" {\n  enforcement_level = \"advisory\"\n\n  enforce {\n    condition     = meta.version != null\n    error_message = \"Give the storage account module a version.\"\n  }\n}\n",
