@@ -2,6 +2,22 @@
 
 All notable changes to LibreDevOpsHelpers are recorded here.
 
+## Unreleased
+
+### Added
+- Terraform policy (`tfpolicy`), HashiCorp's policy language for Terraform:
+  - `Install-LdoTfPolicy` and `Assert-LdoTfPolicy`. The download is checked against its published
+    SHA-256.
+  - `Invoke-LdoTfPolicyValidate` checks policies against the provider schemas.
+  - `Invoke-LdoTfPolicyTest` runs their tests, then checks that the tests prove something: it fixes
+    each condition and filter in a scratch copy, and a test has to break. `tfpolicy test` passes a
+    folder with no tests, a skipped test, and a test that gets the failure it expects from another
+    policy.
+  - `Invoke-LdoTfPolicyLint` checks policies and tests against the
+    [Libre DevOps standard](https://libredevops.org/docs/documents/terraform-policy-standards).
+  - `Format-LdoTfPolicy` formats policy files, which `terraform fmt` passes over.
+  - `Invoke-LdoTfPolicyCheck` runs all four checks.
+
 ## 3.7.0
 
 ### Added

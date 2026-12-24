@@ -270,6 +270,28 @@ Formatting and README generation for Terraform code.
 Terraform version management via tenv.
 - `Install-LdoTenv`, `Test-LdoTenv`, `Invoke-LdoTenvTerraformInstall`
 
+### TfPolicy
+[Terraform policy](https://developer.hashicorp.com/terraform/policy): install the `tfpolicy` CLI, and
+check policies and their tests. Nothing here needs an HCP Terraform account. Judging a real plan does:
+HCP Terraform does that, with the folder attached to it as a policy set.
+- `Install-LdoTfPolicy`, `Assert-LdoTfPolicy`
+- `Format-LdoTfPolicy` formats `.policy.hcl` and `.policytest.hcl` files, which `terraform fmt`
+  passes over. `-Check` changes nothing, and throws when a file is not formatted.
+- `Invoke-LdoTfPolicyLint` checks them against the
+  [Libre DevOps standard](https://libredevops.org/docs/documents/terraform-policy-standards).
+- `Invoke-LdoTfPolicyValidate` runs `tfpolicy validate` on every folder of policies, which checks the
+  attributes they read against the lowest and the highest provider version they allow.
+- `Invoke-LdoTfPolicyTest` runs the tests, then fixes each condition and filter in a scratch copy to
+  check that a test breaks. A policy without tests, and a condition or filter no test depends on, are
+  failures.
+- `Invoke-LdoTfPolicyCheck` runs all four over the same folders, and shows every problem in one run.
+
+```powershell
+Install-LdoTfPolicy -Version 0.5.0
+Format-LdoTfPolicy -PolicyPath ./policies -TestPath ./tests
+Invoke-LdoTfPolicyCheck -PolicyPath ./policies -TestPath ./tests
+```
+
 ### Packer
 Packer build workflow.
 - `Invoke-LdoPackerInit`, `Invoke-LdoPackerValidate`, `Invoke-LdoPackerBuild`,

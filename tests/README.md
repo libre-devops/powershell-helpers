@@ -33,8 +33,9 @@ roughly: reading and repairing JSON (`json.json`), field paths (`paths.json`), m
 (`json-schema.json`), writing YAML (`yaml-write.json`), reading it (`yaml-read.json`), checking
 it (`yaml-check.json`), reading Logic Apps' expressions (`wdl-expressions.json`),
 evaluating Azure Policy definitions (`policy-eval.json`), pivoting on an indicator in Defender
-(`pivot.json`) and changing Defender incidents (`incident-changes.json`). They are copied from ldo-cli's `tests/fakes/shared`, which is where they change;
-copy them here again after a change, and never edit them only here. The tables of `pivot.json` are
-also what the Defender module ships as `pivot-tables.json`: a test fails until that file holds
-them too.
+(`pivot.json`), changing Defender incidents (`incident-changes.json`), and reading and checking
+Terraform policies (`tfpolicy-read.json` and `tfpolicy-lint.json`). They are copied from ldo-cli's
+`tests/fakes/shared`, which is where they change; copy them here again after a change, and never edit
+them only here. The tables of `pivot.json` are also what the Defender module ships as
+`pivot-tables.json`: a test fails until that file holds them too.
 
