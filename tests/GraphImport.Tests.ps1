@@ -139,6 +139,7 @@ Describe 'Invoke-LdoTerraformGraphImportFromPlan' {
             param($plan, $manifest, $code)
             $script:ran = [System.Collections.Generic.List[string]]::new()
             $script:refuse = ''
+            Mock Assert-LdoCommand {}
             function terraform {
                 $script:ran.Add($args -join ' | ')
                 $global:LASTEXITCODE = [int]($args[-1] -eq $script:refuse)
