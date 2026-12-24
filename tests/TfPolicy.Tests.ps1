@@ -138,6 +138,31 @@ Describe 'Invoke-LdoTfPolicyLint' {
         { Invoke-LdoTfPolicyLint -PolicyPath $root } | Should -Not -Throw
     }
 
+    It 'checks a file whose name starts with a dot, as tfpolicy reads it, but no hidden folder' {
+        $root = New-PolicyFolder @{
+            '.a.policy.hcl' = $policy.Replace('version_pinned', 'Pinned')
+            '.a.policytest.hcl' = $test.Replace('modules.policy', '.a.policy')
+            '.terraform/b.policy.hcl' = $policy.Replace('version_pinned', 'Vendored')
+        }
+        Clear-LdoFinding
+        { Invoke-LdoTfPolicyLint -PolicyPath $root } | Should -Throw '*1 fault(s)*'
+        (Get-LdoFinding).Detail | Should -BeExactly ".a.policy.hcl:1: name_not_snake_case: module_policy 'Pinned' is not in snake_case"
+    }
+
+    It 'says that a target is no policy file when it is <Name>' -ForEach @(
+        @{ Name = 'empty'; Target = '' }
+        @{ Name = 'the root of the disk'; Target = '/' }
+        @{ Name = 'no path at all'; Target = "a`0.policy.hcl" }
+        @{ Name = 'like a provider of PowerShell'; Target = 'a::b.policy.hcl' }
+        @{ Name = 'in a folder that is not there'; Target = 'gone/modules.policy.hcl' }
+        @{ Name = 'right but for its capitals'; Target = 'Modules.policy.hcl' }
+    ) {
+        $root = New-PolicyFolder @{ 'modules.policy.hcl' = $policy; 'modules.policytest.hcl' = $test.Replace('modules.policy.hcl', $Target) }
+        Clear-LdoFinding
+        { Invoke-LdoTfPolicyLint -PolicyPath $root } | Should -Throw '*1 fault(s)*'
+        (Get-LdoFinding).Detail | Should -BeExactly "modules.policytest.hcl:2: target_unknown: there is no policy file '$Target'; a target starts from the folder of the policies"
+    }
+
     It 'refuses a rule there is not, and names those there are' {
         { Invoke-LdoTfPolicyLint -PolicyPath (New-PolicyFolder $good) -ExcludeRule 'enforce' } | Should -Throw 'Unknown rule: enforce. The rules are enforce_missing,*'
     }
@@ -411,12 +436,21 @@ Describe 'With the CLI' -Skip:($null -eq (Get-Command tfpolicy -ErrorAction Sile
     It 'asks no more of <Name>' -ForEach @(
         @{ Name = 'a ban than a test of what it bans'; Condition = 'false # not this one'; Mocks = @(@{ Name = 'pinned'; Version = '"5.2.0"'; Fails = $true }) }
         @{ Name = 'a ban in brackets than a test of what it bans'; Condition = '(false)'; Mocks = @(@{ Name = 'pinned'; Version = '"5.2.0"'; Fails = $true }) }
+        @{ Name = 'a ban with a comment in it than a test of what it bans'; Condition = '/* a */ ( /* b */ false ) # c'; Mocks = @(@{ Name = 'pinned'; Version = '"5.2.0"'; Fails = $true }) }
         @{ Name = 'a filter that leaves nothing out'; Filter = 'true'; Condition = 'meta.version != null'; Mocks = @(
                 @{ Name = 'pinned'; Version = '"5.2.0"' }, @{ Name = 'unpinned'; Version = 'null'; Fails = $true })
         }
     ) {
         $body = "$(if ($Filter) { "  filter = $Filter`n" })$($enforce.Replace('meta.version != null', $Condition))"
         { Invoke-LdoTfPolicyTest -PolicyPath (New-Case -Body $body -Mock (($Mocks | ForEach-Object { New-Mock @_ }) -join "`n")) } | Should -Not -Throw
+    }
+
+    It 'finds what the tests do not prove of a policy in a file whose name starts with a dot' {
+        $mocks = "policytest {`n  targets = [`".a.policy.hcl`"]`n}`n$(New-Mock -Name 'pinned' -Version '"5.2.0"')"
+        $root = New-PolicyFolder @{ '.a.policy.hcl' = $policy; '.a.policytest.hcl' = $mocks }
+        { Invoke-LdoTfPolicyTest -PolicyPath $root } | Should -Throw '*the tests pass but leave 1 gap(s)*'
+        [System.IO.File]::WriteAllText("$root/.a.policytest.hcl", "$mocks`n$(New-Mock -Name 'unpinned' -Version 'null' -Fails)")
+        { Invoke-LdoTfPolicyTest -PolicyPath $root } | Should -Not -Throw
     }
 
     It 'is not misled by a message that reads what a mock leaves out' {
@@ -546,6 +580,12 @@ Describe 'Format-LdoTfPolicy' {
         }
         Invoke-InModule Format-LdoTfPolicy @{ PolicyPath = $root }
         [System.IO.File]::ReadAllText("$root/a.policy.hcl", $latin) | Should -BeExactly "# caf$([char]0xE9)`na = 1`n"
+    }
+
+    It 'formats a file whose name starts with a dot, which terraform fmt passes over' {
+        $root = New-PolicyFolder @{ '.a.policy.hcl' = "  a = 1`n"; '.git/b.policy.hcl' = "  b = 1`n" }
+        Format-LdoTfPolicy -PolicyPath $root
+        '.a.policy.hcl', '.git/b.policy.hcl' | ForEach-Object { [System.IO.File]::ReadAllText("$root/$_") } | Should -Be "a = 1`n", "  b = 1`n"
     }
 
     It 'does not hand terraform the PWD of the shell, which may be a link' {

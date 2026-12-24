@@ -188,14 +188,15 @@ function Read-LdoHclBody {
 }
 
 function Get-LdoTfPolicyFile {
-    # Internal. The files under some folders with a given ending, each once, leaving out hidden
-    # folders such as .terraform and .git, which Windows would list. Linked folders are not followed,
-    # because what is in them belongs somewhere else; -Link gives those instead.
+    # Internal. The files under some folders with a given ending, each once: those whose name starts
+    # with a dot too, as tfpolicy reads them, but nothing in a hidden folder such as .terraform or
+    # .git. Linked folders are not followed, because what is in them belongs somewhere else; -Link
+    # gives those instead.
     param([string[]]$Path, [string]$Ending, [switch]$Link)
 
     $found = foreach ($root in (Resolve-Path -LiteralPath $Path).ProviderPath) {
         $(if ($Link) { Get-ChildItem -LiteralPath $root -Recurse -Directory -Attributes ReparsePoint }
-            else { Get-ChildItem -LiteralPath $root -Recurse -File }) |
+            else { Get-ChildItem -LiteralPath $root -Recurse -File -Force }) |
             Where-Object Name -CLike "*$Ending" |
             Where-Object {
                 $inside = [System.IO.Path]::GetRelativePath($root, (Split-Path -Path $_.FullName -Parent))
@@ -285,6 +286,16 @@ function Complete-LdoTfPolicyCheck {
     $global:LASTEXITCODE = 0
 }
 
+function Get-LdoHclText {
+    # Internal. What an expression says, without its comments. The strings are matched so that a # or
+    # a // in one stays.
+    param([string]$Text, [object]$Expression)
+
+    $written = $Text.Substring($Expression.Start, $Expression.End - $Expression.Start)
+    $written = [regex]::Replace($written, '"(?:[^"\\]|\\.)*"|(?:#|//)[^\n]*|/\*[\s\S]*?\*/', { param($Match) if ($Match.Value[0] -eq '"') { $Match.Value } })
+    return $written.Trim()
+}
+
 function Read-LdoTfPolicyFile {
     # Internal. A policy or test file: its text, and the blocks in it.
     param([string]$Path)
@@ -314,7 +325,7 @@ function Copy-LdoTfPolicyFile {
     $copy = Get-LdoTfPolicyCopyPath -Path $Path -Below $Below
     New-Item -ItemType Directory -Path (Split-Path -Path $copy -Parent) -Force | Out-Null
     Copy-Item -LiteralPath $Path -Destination $copy -Force
-    (Get-Item -LiteralPath $copy).IsReadOnly = $false
+    (Get-Item -LiteralPath $copy -Force).IsReadOnly = $false
     return $copy
 }
 
@@ -325,8 +336,8 @@ function Copy-LdoTfPolicySet {
     # error would look like a test that noticed.
     param([string]$PolicyFolder, [string]$TestFolder, [string]$Destination)
 
-    $files = @(Get-ChildItem -LiteralPath $PolicyFolder -File -Filter '*.policy.hcl') +
-    @(Get-ChildItem -LiteralPath $TestFolder -File -Filter '*.policytest.hcl')
+    $files = @(Get-ChildItem -LiteralPath $PolicyFolder -File -Force -Filter '*.policy.hcl') +
+    @(Get-ChildItem -LiteralPath $TestFolder -File -Force -Filter '*.policytest.hcl')
     foreach ($file in $files) {
         $copy = Copy-LdoTfPolicyFile -Path $file.FullName -Below $Destination
         try { $read = Read-LdoTfPolicyFile -Path $file.FullName }
@@ -377,11 +388,11 @@ function Get-LdoTfPolicyGap {
             throw "the tests in $TestFolder pass where they are but not in a copy, so what they prove cannot be checked: $($control.Text)"
         }
 
-        foreach ($file in Get-ChildItem -LiteralPath $copy.Policies -File -Filter '*.policy.hcl') {
+        foreach ($file in Get-ChildItem -LiteralPath $copy.Policies -File -Force -Filter '*.policy.hcl') {
             $read = Read-LdoTfPolicyFile -Path $file.FullName
             $text = $read.Text
             # What an expression says, without brackets around the whole of it.
-            $written = { param([object]$Expression) $text.Substring($Expression.Start, $Expression.End - $Expression.Start) -replace '^[\s(]+|[\s)]+$' }
+            $written = { param([object]$Expression) (Get-LdoHclText -Text $text -Expression $Expression) -replace '^[\s(]+|[\s)]+$' }
             $unnoticed = {
                 # Whether the tests still pass with an expression of this file fixed to a value.
                 param([object]$Expression, [string]$Value)
@@ -434,18 +445,26 @@ function Get-LdoTfPolicyGap {
     }
 }
 
+function Test-LdoTfPolicyTarget {
+    # Internal. Whether a target of a test is the name of a policy file that is there, capitals
+    # included, even on a disk that does not tell them apart.
+    param([string]$Target, [string]$PolicyFolder)
+
+    try {
+        $path = [System.IO.Path]::GetFullPath($Target, $PolicyFolder)
+        $names = [System.IO.Directory]::GetFiles([System.IO.Path]::GetDirectoryName($path)) | ForEach-Object { [System.IO.Path]::GetFileName($_) }
+    }
+    catch { return $false } # It is no path, or its folder is not there.
+    return $Target -clike '*.policy.hcl' -and $names -ccontains [System.IO.Path]::GetFileName($path)
+}
+
 function Get-LdoTfPolicyFault {
     # Internal. The rules of $script:TfPolicyRules that one policy or test file breaks: the rule,
     # the place in the text, and what is wrong. $PolicyFolder is where a test's targets start from.
     param([object]$File, [string]$PolicyFolder)
 
     $fault = { param([string]$Rule, [int]$At, [string]$Message) [pscustomobject]@{ Rule = $Rule; At = $At; Message = $Message } }
-    $text = {
-        # An expression without its comments. The strings are matched so that a # or a // in one stays.
-        param([object]$Expression)
-        $written = $File.Text.Substring($Expression.Start, $Expression.End - $Expression.Start)
-        [regex]::Replace($written, '"(?:[^"\\]|\\.)*"|(?:#|//)[^\n]*|/\*[\s\S]*?\*/', { param($Match) if ($Match.Value[0] -eq '"') { $Match.Value } }).Trim()
-    }
+    $text = { param([object]$Expression) Get-LdoHclText -Text $File.Text -Expression $Expression }
     $named = {
         # A block with no label is an error of its own, which tfpolicy gives.
         param([string]$Kind, [object]$Name, [int]$At)
@@ -465,9 +484,7 @@ function Get-LdoTfPolicyFault {
         }
         else {
             foreach ($target in [regex]::Matches((& $text $targets), '"([^"]*)"') | ForEach-Object { $_.Groups[1].Value }) {
-                $path = [System.IO.Path]::GetFullPath($target, $PolicyFolder)
-                $beside = Get-ChildItem -LiteralPath (Split-Path -Path $path -Parent) -File -ErrorAction SilentlyContinue | ForEach-Object Name
-                if ($target -cnotlike '*.policy.hcl' -or $beside -cnotcontains (Split-Path -Path $path -Leaf)) {
+                if (-not (Test-LdoTfPolicyTarget -Target $target -PolicyFolder $PolicyFolder)) {
                     & $fault 'target_unknown' $targets.Start "there is no policy file '$target'; a target starts from the folder of the policies"
                 }
             }
@@ -1006,16 +1023,17 @@ function Format-LdoTfPolicy {
     Assert-LdoCommand -Name 'terraform'
 
     # terraform fmt takes only files with the endings it knows, so each is formatted in a copy
-    # that has one. The copy keeps the file's name, which is what a syntax error is reported by.
+    # that has one. The copy keeps the file's name, which is what a syntax error is reported by. Only
+    # a dot at its start goes, as terraform fmt passes over a hidden file too.
     $work = Join-Path ([System.IO.Path]::GetTempPath()) ("ldo-tfpolicy-" + [guid]::NewGuid())
     New-Item -ItemType Directory -Path $work | Out-Null
     try {
         $copies = foreach ($file in $files) {
             $folder = Join-Path $work "$($files.IndexOf($file))"
             New-Item -ItemType Directory -Path $folder | Out-Null
-            $copy = Join-Path $folder "$($file.Name).tf"
+            $copy = Join-Path $folder "$($file.Name.TrimStart('.')).tf"
             Copy-Item -LiteralPath $file.FullName -Destination $copy
-            (Get-Item -LiteralPath $copy).IsReadOnly = $false
+            (Get-Item -LiteralPath $copy -Force).IsReadOnly = $false
             [pscustomobject]@{ File = $file.FullName; Copy = $copy }
         }
         # terraform works out the way to the copies from PWD, which leads astray when the shell came

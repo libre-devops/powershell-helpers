@@ -27,6 +27,8 @@ All notable changes to LibreDevOpsHelpers are recorded here.
 - `Format-LdoTfPolicy` leaves what is not UTF-8 in a file as it is. It wrote U+FFFD in its place.
 - `Invoke-LdoTfPolicyLint` reports a file that is not UTF-8, and `Invoke-LdoTfPolicyTest` names the
   file it cannot read.
+- The Terraform policy commands check a file whose name starts with a dot, which tfpolicy reads too.
+- `Invoke-LdoTfPolicyLint` reports a target such as `"/"`. It ended with an error of PowerShell's own.
 
 ## 3.8.0
 
