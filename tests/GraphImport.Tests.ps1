@@ -130,6 +130,67 @@ Describe 'Invoke-LdoTerraformGraphImportFromPlan' {
         $rows[1].Id | Should -Be 'security/rules/detectionRules/67890?api-version=beta'
     }
 
+    It 'imports each rule in the folder of the configuration, and says how many failed' {
+        $planFile = Join-Path $TestDrive 'plan.json'
+        Set-Content -Path $planFile -Value $script:planJson
+        $code = (New-Item -ItemType Directory -Force -Path (Join-Path $TestDrive 'the code')).FullName
+
+        InModuleScope LibreDevOpsHelpers.Terraform.GraphImport -Parameters @{ plan = $planFile; manifest = (Join-Path $TestDrive 'map.csv'); code = $code } {
+            param($plan, $manifest, $code)
+            $script:ran = [System.Collections.Generic.List[string]]::new()
+            $script:refuse = ''
+            function terraform {
+                $script:ran.Add($args -join ' | ')
+                $global:LASTEXITCODE = [int]($args[-1] -eq $script:refuse)
+            }
+            Mock Get-LdoCustomDetectionRule {
+                @([pscustomobject]@{ id = '12345'; displayName = 'Rule A' },
+                    [pscustomobject]@{ id = '67890'; displayName = 'Rule B' })
+            }
+            $expected = @(
+                "-chdir=$code | import | module.d.msgraph_resource.detection_rules[`"12345`"] | security/rules/detectionRules/12345?api-version=beta"
+                "-chdir=$code | import | module.d.msgraph_resource.detection_rules[`"named`"] | security/rules/detectionRules/67890?api-version=beta"
+            )
+
+            Invoke-LdoTerraformGraphImportFromPlan -PlanJson $plan -CodePath $code -Manifest $manifest
+            $script:ran | Should -Be $expected
+            Should -Invoke Get-LdoCustomDetectionRule -Times 1 -Exactly -Because 'Graph allows ten lists a minute'
+
+            $script:ran.Clear()
+            $script:refuse = 'security/rules/detectionRules/12345?api-version=beta'
+            { Invoke-LdoTerraformGraphImportFromPlan -PlanJson $plan -CodePath $code -Manifest $manifest } |
+                Should -Throw 'Graph import: 1 of 2 import(s) failed*'
+            $script:ran | Should -Be $expected
+            $global:LASTEXITCODE = 0
+        }
+    }
+
+    It 'stops when the rules cannot be listed, rather than say there is nothing to import' {
+        $planFile = Join-Path $TestDrive 'plan.json'
+        Set-Content -Path $planFile -Value $script:planJson
+
+        InModuleScope LibreDevOpsHelpers.Terraform.GraphImport -Parameters @{ plan = $planFile; dir = $TestDrive } {
+            param($plan, $dir)
+            Mock Get-LdoCustomDetectionRule { throw 'Forbidden' }
+            { Invoke-LdoTerraformGraphImportFromPlan -PlanJson $plan -CodePath $dir -DryRun -Manifest (Join-Path $dir 'map.csv') } |
+                Should -Throw '*Forbidden*'
+            Should -Invoke Get-LdoCustomDetectionRule -Times 1 -Exactly
+        }
+    }
+
+    It 'says there is nothing to import when none of the rules exists yet' {
+        $planFile = Join-Path $TestDrive 'plan.json'
+        Set-Content -Path $planFile -Value $script:planJson
+        $manifest = Join-Path $TestDrive 'none.csv'
+
+        InModuleScope LibreDevOpsHelpers.Terraform.GraphImport -Parameters @{ plan = $planFile; dir = $TestDrive; manifest = $manifest } {
+            param($plan, $dir, $manifest)
+            Mock Get-LdoCustomDetectionRule { @() }
+            Invoke-LdoTerraformGraphImportFromPlan -PlanJson $plan -CodePath $dir -DryRun -Manifest $manifest
+        }
+        Test-Path $manifest | Should -BeFalse
+    }
+
     It 'reports nothing to import on an empty plan' {
         $planFile = Join-Path $TestDrive 'empty-plan.json'
         Set-Content -Path $planFile -Value '{"resource_changes": []}'

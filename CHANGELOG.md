@@ -5,6 +5,18 @@ All notable changes to LibreDevOpsHelpers are recorded here.
 ## Unreleased
 
 ### Fixed
+- `Invoke-LdoTerraformGraphImportFromPlan` imports the rules. It gave Terraform a folder named
+  `$CodePath`, so every import failed and only a dry run worked. It lists the rules once, where one list
+  for each resource met Graph's limit of ten a minute, and it stops when they cannot be listed, where it
+  said there was nothing to import.
+- `Export-LdoCustomDetectionRule` writes a rule's `lookback`, `event_grouping_kind`, `incident` and
+  `log_analytics_workspace_ids`, where they are not what Defender does by itself, as
+  `ldo xdr detections export` does. They were left out of the file, and
+  `terraform-msgraph-xdr-custom-detection-rules` sets back what a file does not give.
+- `ConvertTo-LdoDetectionRuleBody` sends those four too, and `ConvertTo-LdoCanonicalDetectionRule`
+  takes them in any case, as the Terraform module does.
+- An exclusion may name the entity kinds `ai_agents`, `registry_keys` and `teams_messages`, which the
+  Terraform module now maps.
 - `Format-LdoTfPolicy` works when the shell came to the folder through a link. It said that
   `terraform fmt` could not read every file.
 - The Terraform policy commands check every file and folder on Linux, where two names may differ only
@@ -15,14 +27,6 @@ All notable changes to LibreDevOpsHelpers are recorded here.
 - `Format-LdoTfPolicy` leaves what is not UTF-8 in a file as it is. It wrote U+FFFD in its place.
 - `Invoke-LdoTfPolicyLint` reports a file that is not UTF-8, and `Invoke-LdoTfPolicyTest` names the
   file it cannot read.
-- `Export-LdoCustomDetectionRule` writes a rule's `lookback`, `event_grouping_kind`, `incident` and
-  `log_analytics_workspace_ids`, where they are not what Defender does by itself, as
-  `ldo xdr detections export` does. They were left out of the file, and
-  `terraform-msgraph-xdr-custom-detection-rules` sets back what a file does not give.
-- `ConvertTo-LdoDetectionRuleBody` sends those four too, and `ConvertTo-LdoCanonicalDetectionRule`
-  takes them in any case, as the Terraform module does.
-- An exclusion may name the entity kinds `ai_agents`, `registry_keys` and `teams_messages`, which the
-  Terraform module now maps.
 
 ## 3.8.0
 

@@ -30,6 +30,10 @@ function Get-LdoTerraformGraphImportResourceId {
     .PARAMETER ApiVersion
         API version used when the planned attributes do not carry one. Defaults to beta.
 
+    .PARAMETER Existing
+        The objects already in the tenant, to match against. They are listed from Graph when this is
+        not given; give it when resolving more than a few, because Graph limits lists to ten a minute.
+
     .EXAMPLE
         Get-LdoTerraformGraphImportResourceId -Url 'security/rules/detectionRules' -After $after
 
@@ -41,7 +45,8 @@ function Get-LdoTerraformGraphImportResourceId {
     param(
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Url,
         [Parameter(Mandatory)][psobject]$After,
-        [ValidateSet('v1.0', 'beta')][string]$ApiVersion = 'beta'
+        [ValidateSet('v1.0', 'beta')][string]$ApiVersion = 'beta',
+        [AllowEmptyCollection()][object[]]$Existing
     )
 
     $norm = $Url.Trim('/')
@@ -56,14 +61,16 @@ function Get-LdoTerraformGraphImportResourceId {
     $plannedId = if ($body -and $body.PSObject.Properties['id'] -and $body.id) { "$($body.id)" } else { $null }
     $plannedName = if ($body -and $body.PSObject.Properties['displayName'] -and $body.displayName) { "$($body.displayName)" } else { $null }
 
-    $existing = @(Get-LdoCustomDetectionRule -ApiVersion $ver)
+    if (-not $PSBoundParameters.ContainsKey('Existing')) {
+        $Existing = @(Get-LdoCustomDetectionRule -ApiVersion $ver)
+    }
 
     $hit = $null
     if ($plannedId) {
-        $hit = $existing | Where-Object { "$($_.id)" -eq $plannedId } | Select-Object -First 1
+        $hit = $Existing | Where-Object { "$($_.id)" -eq $plannedId } | Select-Object -First 1
     }
     if (-not $hit -and $plannedName) {
-        $named = @($existing | Where-Object { $_.displayName -eq $plannedName })
+        $named = @($Existing | Where-Object { $_.displayName -eq $plannedName })
         if ($named.Count -gt 1) {
             Write-LdoLog -Level WARN -Message "Display name '$plannedName' matches $($named.Count) rules; refusing an ambiguous import (set the rule id to the server id instead)."
             return $null
@@ -139,6 +146,7 @@ function Invoke-LdoTerraformGraphImportFromPlan {
     }
 
     $imports = @()
+    $live = @{}
 
     foreach ($chg in $plan.resource_changes) {
         if ($chg.mode -ne 'managed') { continue }
@@ -154,8 +162,13 @@ function Invoke-LdoTerraformGraphImportFromPlan {
             continue
         }
 
+        # Listed once for each API version, since Graph allows ten lists a minute. A list that fails ends
+        # the run: without it, a rule that exists would pass for one to create.
+        $version = if ($after.PSObject.Properties['api_version'] -and $after.api_version) { "$($after.api_version)" } else { 'beta' }
+        if (-not $live.ContainsKey($version)) { $live[$version] = @(Get-LdoCustomDetectionRule -ApiVersion $version) }
+
         try {
-            $id = Get-LdoTerraformGraphImportResourceId -Url $url -After $after
+            $id = Get-LdoTerraformGraphImportResourceId -Url $url -After $after -Existing $live[$version]
             if (-not $id) {
                 Write-LdoLog -Level WARN -Message "No live Graph object for ${addr}; skipping (it will be created on apply)."
                 continue
@@ -183,7 +196,7 @@ function Invoke-LdoTerraformGraphImportFromPlan {
             continue
         }
         Write-LdoLog -Level INFO -Message "Importing $($import.Address)"
-        & terraform -chdir=$CodePath import $import.Address $import.Id
+        & terraform "-chdir=$CodePath" import $import.Address $import.Id
         if ($LASTEXITCODE -ne 0) {
             $failed++
             Write-LdoLog -Level ERROR -Message "terraform import failed for $($import.Address) (exit $LASTEXITCODE)."
