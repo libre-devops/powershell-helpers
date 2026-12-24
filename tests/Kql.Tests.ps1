@@ -239,6 +239,24 @@ Describe 'ConvertTo-LdoCanonicalDetectionRule' {
         $out.alert.mitre[1].techniques[0].sub_techniques[0] | Should -Be 'T1562.008'
     }
 
+    It 'normalises the look-back and how events and alerts are grouped' {
+        $rule = '{"lookback":"p7d","alert":{"event_grouping_kind":"single alert"},"incident":{"alert_grouping":{"lookback_duration":"pt5h","matching_method":"Selected","group_by_entities":["Hosts"],"group_by_alert_fields":["display name","SEVERITY"],"group_by_custom_fields":["CommandLine"]}}}' |
+            ConvertFrom-Json
+        $out = ConvertTo-LdoCanonicalDetectionRule -Rule $rule
+        $out.lookback | Should -BeExactly 'P7D'
+        $out.alert.event_grouping_kind | Should -BeExactly 'singleAlert'
+        $grouping = $out.incident.alert_grouping
+        $grouping.lookback_duration | Should -BeExactly 'PT5H'
+        $grouping.matching_method | Should -BeExactly 'selected'
+        @($grouping.group_by_entities) | Should -BeExactly @('hosts')
+        @($grouping.group_by_alert_fields) | Should -BeExactly @('displayName', 'severity')
+        @($grouping.group_by_custom_fields) | Should -BeExactly @('CommandLine')
+        $unknown = '{"alert":{"event_grouping_kind":"perEvent"},"incident":{"alert_grouping":{"matching_method":"some"}}}' | ConvertFrom-Json
+        $out = ConvertTo-LdoCanonicalDetectionRule -Rule $unknown
+        $out.alert.event_grouping_kind | Should -BeExactly 'perEvent'
+        $out.incident.alert_grouping.matching_method | Should -BeExactly 'some'
+    }
+
     It 'leaves unknown values untouched for the schema to reject' {
         $rule = '{"status":"Enabled","alert":{"mitre":[{"tactic":"NotATactic"}]}}' | ConvertFrom-Json
         (ConvertTo-LdoCanonicalDetectionRule -Rule $rule).alert.mitre[0].tactic | Should -Be 'NotATactic'
@@ -543,6 +561,83 @@ Describe 'Export-LdoCustomDetectionRule' -Skip:(-not $yamlReady) {
     }
 }
 
+Describe 'Export-LdoCustomDetectionRule, look-back and grouping' -Skip:(-not $yamlReady) {
+
+    BeforeEach {
+        # As Graph beta returns a rule: every setting is there, the ones nobody chose as well.
+        $script:grouped = @'
+{"id":"impossible-parent-process","displayName":"Impossible parent process","description":"","status":"enabled",
+ "queryCondition":{"queryText":"DeviceProcessEvents\n| project Timestamp, ReportId, DeviceId, AccountSid, ProcessCommandLine"},
+ "schedule":{"period":"1H","frequency":"PT1H","lookback":"P7D"},
+ "detectionAction":{
+   "responseActions":[],"automatedActions":{"isolateDevices":[],"runAntivirusScans":[]},
+   "organizationalScope":{"scopeType":null,"scopeNames":[],"deviceGroups":[],"logAnalyticsWorkspaceIds":["11111111-2222-3333-4444-555555555555"]},
+   "incidentConfiguration":{"isExcludedFromIncidentCorrelation":true,"alertGroupingConfiguration":{"isEnabled":true,"lookbackDuration":"PT12H","matchingMethod":"selected","groupByEntities":"user,machine","groupByAlertFields":"displayName,severity","groupByCustomFields":["CommandLine"]}},
+   "alertTemplate":{"title":"Impossible parent process","description":"d","severity":"high","recommendedActions":"","eventGroupingKind":"singleAlert",
+     "tactics":[{"tactic":"Execution","techniques":[]}],"customDetails":{"CommandLine":"ProcessCommandLine"},
+     "entityMappings":{"accounts":[{"sidColumn":"AccountSid","upnColumn":""}],"hosts":[{"deviceIdColumn":"DeviceId"}],"registryKeys":[]}}}}
+'@
+        # Exports one rule and reads the file back.
+        $script:roundTrip = {
+            param([string]$Json)
+            $out = Join-Path $TestDrive ("expg-" + [guid]::NewGuid())
+            InModuleScope LibreDevOpsHelpers.Kql -Parameters @{ out = $out; json = $Json } {
+                param($out, $json)
+                Mock Invoke-LdoGraphRequest { ('{"value":[' + $json + ']}') | ConvertFrom-Json }
+                Export-LdoCustomDetectionRule -OutDir $out | Out-Null
+            }
+            Get-ChildItem -Path $out -Recurse -Filter '*.yaml' | Select-Object -First 1
+        }
+    }
+
+    It 'writes them in the words of the module, and the file makes the same rule again' {
+        $file = & $script:roundTrip $script:grouped
+        $spec = ConvertFrom-LdoYaml -Path $file.FullName
+        "$($spec.lookback)" | Should -BeExactly 'P7D'
+        "$($spec.alert.event_grouping_kind)" | Should -BeExactly 'singleAlert'
+        @($spec.log_analytics_workspace_ids) | Should -Be @('11111111-2222-3333-4444-555555555555')
+        $spec.incident.is_excluded_from_incident_correlation | Should -BeTrue
+        $grouping = $spec.incident.alert_grouping
+        "$($grouping.lookback_duration) $($grouping.matching_method)" | Should -BeExactly 'PT12H selected'
+        @($grouping.group_by_entities) | Should -BeExactly @('accounts', 'hosts')
+        @($grouping.group_by_alert_fields) | Should -BeExactly @('displayName', 'severity')
+        @($grouping.group_by_custom_fields) | Should -BeExactly @('CommandLine')
+
+        $body = ConvertTo-LdoDetectionRuleBody -Path $file.FullName | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+        $rule = $script:grouped | ConvertFrom-Json
+        $body.schedule.lookback | Should -BeExactly 'P7D'
+        $body.detectionAction.alertTemplate.eventGroupingKind | Should -BeExactly 'singleAlert'
+        @($body.detectionAction.organizationalScope.logAnalyticsWorkspaceIds) | Should -Be @('11111111-2222-3333-4444-555555555555')
+        ($body.detectionAction.incidentConfiguration | ConvertTo-Json -Depth 5) |
+            Should -BeExactly ($rule.detectionAction.incidentConfiguration | ConvertTo-Json -Depth 5)
+    }
+
+    It 'leaves out what Defender does by itself, for a rule every <Frequency>' -ForEach @(
+        @{ Frequency = 'PT1H'; Lookback = 'PT4H' }
+        @{ Frequency = 'PT3H'; Lookback = 'PT12H' }
+        @{ Frequency = 'PT12H'; Lookback = 'P2D' }
+        @{ Frequency = 'PT24H'; Lookback = 'P30D' }
+        @{ Frequency = 'P1D'; Lookback = 'P30D' }
+        @{ Frequency = 'PT0S'; Lookback = 'PT1H' }
+    ) {
+        $rule = $script:grouped | ConvertFrom-Json
+        $rule.schedule.frequency = $Frequency
+        $rule.schedule.lookback = $Lookback
+        $rule.detectionAction.alertTemplate.eventGroupingKind = 'alertPerEvent'
+        $rule.detectionAction.organizationalScope.logAnalyticsWorkspaceIds = @()
+        $rule.detectionAction.incidentConfiguration.isExcludedFromIncidentCorrelation = $false
+        $rule.detectionAction.incidentConfiguration.alertGroupingConfiguration.isEnabled = $false
+        $file = & $script:roundTrip ($rule | ConvertTo-Json -Depth 20)
+        Get-Content -Raw $file.FullName | Should -Not -Match 'lookback|event_grouping_kind|log_analytics|incident'
+    }
+
+    It 'notes what it has no name for' {
+        $file = & $script:roundTrip ($script:grouped -replace 'user,machine', 'machine,somethingNew')
+        Get-Content -Raw $file.FullName | Should -Match 'TODO\(export\): alerts are also grouped by somethingNew'
+        @((ConvertFrom-LdoYaml -Path $file.FullName).incident.alert_grouping.group_by_entities) | Should -Be @('hosts')
+    }
+}
+
 Describe 'Remove-LdoDetectionRuleId' {
 
     It 'strips the top level id from YAML, keeps comments, and backs up' {
@@ -661,6 +756,22 @@ automated_actions:
         $body = ConvertTo-LdoDetectionRuleBody -Rule $rule -Id 'o'
         $body.detectionAction.alertTemplate.entityMappings.oAuthApplications[0].oAuthAppIdColumn |
             Should -Be 'OAuthAppId'
+    }
+
+    It 'groups alerts by the defaults when the block says no more' {
+        $rule = '{"display_name":"g","query":"EmailEvents","frequency":"PT1H","incident":{"alert_grouping":{}},"alert":{"severity":"low"}}' | ConvertFrom-Json
+        $config = (ConvertTo-LdoDetectionRuleBody -Rule $rule -Id 'g').detectionAction.incidentConfiguration
+        $config.isExcludedFromIncidentCorrelation | Should -BeFalse
+        $config.alertGroupingConfiguration.isEnabled | Should -BeTrue
+        $config.alertGroupingConfiguration.lookbackDuration | Should -Be 'PT5H'
+        $config.alertGroupingConfiguration.matchingMethod | Should -Be 'allEntities'
+        $config.alertGroupingConfiguration.groupByEntities | Should -Be 'none'
+        $config.alertGroupingConfiguration.groupByAlertFields | Should -Be 'none'
+        @($config.alertGroupingConfiguration.groupByCustomFields).Count | Should -Be 0
+        $plain = '{"display_name":"p","query":"EmailEvents","frequency":"PT1H","alert":{"severity":"low"}}' | ConvertFrom-Json
+        $body = ConvertTo-LdoDetectionRuleBody -Rule $plain -Id 'p'
+        $body.detectionAction.Contains('incidentConfiguration') | Should -BeFalse
+        $body.schedule.Contains('lookback') | Should -BeFalse
     }
 
     It 'requires an id from somewhere' {

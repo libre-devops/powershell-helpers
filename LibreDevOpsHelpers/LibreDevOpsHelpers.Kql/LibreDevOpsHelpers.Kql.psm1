@@ -445,10 +445,11 @@ function ConvertTo-LdoCanonicalDetectionRule {
     .DESCRIPTION
         Mirrors the value normalisation the terraform-msgraph-xdr-custom-detection-rules module
         applies at plan time, so the CI schema gate and Terraform never disagree: keys stay strict,
-        values are forgiving. status, severity and isolation_type lowercase; frequency and
-        technique ids uppercase; tactics resolve case and separator insensitively to the canonical
-        ATT&CK spelling (including the British DefenceEvasion to the API's DefenseEvasion). Values
-        that match nothing are left untouched for the schema to reject with the canonical list.
+        values are forgiving. status, severity and isolation_type lowercase; durations and
+        technique ids uppercase; how events and alerts are grouped takes Graph's own spelling from
+        any case or separator, and so do tactics, which resolve to the canonical ATT&CK spelling
+        (including the British DefenceEvasion to the API's DefenseEvasion). Values that match
+        nothing are left untouched for the schema to reject with the canonical list.
 
     .PARAMETER Rule
         The parsed rule (a PSCustomObject tree, for example from ConvertFrom-Json). Mutated in
@@ -479,9 +480,39 @@ function ConvertTo-LdoCanonicalDetectionRule {
     if ($Rule.PSObject.Properties['frequency'] -and $Rule.frequency -is [string]) {
         $Rule.frequency = $Rule.frequency.ToUpperInvariant()
     }
+    if ($Rule.PSObject.Properties['lookback'] -and $Rule.lookback -is [string]) {
+        $Rule.lookback = $Rule.lookback.ToUpperInvariant()
+    }
+
+    # Graph's spelling of each choice, by what is left of it in lower case without separators.
+    $choices = @{
+        alertperevent = 'alertPerEvent'; singlealert = 'singleAlert'
+        allentities = 'allEntities'; ruleonly = 'ruleOnly'; selected = 'selected'
+        displayname = 'displayName'; severity = 'severity'
+    }
+    $spell = {
+        param($Value)
+        $keyed = ("$Value" -replace '[ _-]', '').ToLowerInvariant()
+        if ($Value -is [string] -and $choices.ContainsKey($keyed)) { $choices[$keyed] } else { $Value }
+    }
+    $incident = if ($Rule.PSObject.Properties['incident']) { $Rule.incident } else { $null }
+    $grouping = if ($incident -is [pscustomobject] -and $incident.PSObject.Properties['alert_grouping']) { $incident.alert_grouping } else { $null }
+    if ($grouping -is [pscustomobject]) {
+        if ($grouping.PSObject.Properties['lookback_duration'] -and $grouping.lookback_duration -is [string]) {
+            $grouping.lookback_duration = $grouping.lookback_duration.ToUpperInvariant()
+        }
+        if ($grouping.PSObject.Properties['matching_method']) { $grouping.matching_method = & $spell $grouping.matching_method }
+        if ($grouping.PSObject.Properties['group_by_alert_fields']) {
+            $grouping.group_by_alert_fields = @($grouping.group_by_alert_fields | ForEach-Object { & $spell $_ })
+        }
+        if ($grouping.PSObject.Properties['group_by_entities']) {
+            $grouping.group_by_entities = @($grouping.group_by_entities | ForEach-Object { if ($_ -is [string]) { $_.ToLowerInvariant() } else { $_ } })
+        }
+    }
 
     $alert = if ($Rule.PSObject.Properties['alert']) { $Rule.alert } else { $null }
     if ($alert -and $alert -is [pscustomobject]) {
+        if ($alert.PSObject.Properties['event_grouping_kind']) { $alert.event_grouping_kind = & $spell $alert.event_grouping_kind }
         if ($alert.PSObject.Properties['severity'] -and $alert.severity -is [string]) {
             $alert.severity = $alert.severity.ToLowerInvariant()
         }
@@ -1343,9 +1374,10 @@ function Get-LdoKqlActionTypeProblem {
 
 # The Terraform module's entity mapping groups, each a kind of entity a rule can map.
 $script:ExclusionKinds = @(
-    'accounts', 'amazon_resources', 'azure_resources', 'cloud_applications', 'dns', 'files',
-    'google_cloud_resources', 'hosts', 'ips', 'mail_clusters', 'mail_messages', 'mailboxes',
-    'oauth_applications', 'processes', 'registry_values', 'security_groups', 'urls'
+    'accounts', 'ai_agents', 'amazon_resources', 'azure_resources', 'cloud_applications', 'dns',
+    'files', 'google_cloud_resources', 'hosts', 'ips', 'mail_clusters', 'mail_messages',
+    'mailboxes', 'oauth_applications', 'processes', 'registry_keys', 'registry_values',
+    'security_groups', 'teams_messages', 'urls'
 )
 $script:ExclusionRequired = @('kind', 'values', 'rules', 'reason', 'expires')
 $script:ExclusionOptional = @('ticket', 'columns')
@@ -2106,6 +2138,8 @@ function Export-LdoCustomDetectionRule {
         module's snake_case authoring schema; the SERVER ASSIGNED rule id is kept in the file on
         purpose, because the Terraform module uses the id as the rule key, so terraform import
         addresses and every later plan line up (new rules authored by hand should omit id).
+        A look-back, or a way of grouping events, alerts or incidents, is written only where it is
+        not what Defender gives a rule that names none, which is what the module sends too.
         Legacy shape rules (category, mitreTechniques, impactedAssets, responseActions, schedule
         period strings) are converted best endeavours, with anything unconvertible emitted as a
         TODO comment inside the file rather than silently dropped.
@@ -2236,12 +2270,17 @@ function Export-LdoCustomDetectionRule {
             }
         }
         $spec.frequency = $freq
+        $lookback = if ($rule.schedule.PSObject.Properties['lookback']) { "$($rule.schedule.lookback)" } else { '' }
+        if ($lookback -and $freq -ne 'PT0S' -and $lookback -ne $script:LdoDetectionLookbacks[$freq]) { $spec.lookback = $lookback }
         $spec.query = $rule.queryCondition.queryText
 
         $alert = [ordered]@{}
         if ($template.PSObject.Properties['title'] -and $template.title) { $alert.title = $template.title }
         if ($template.PSObject.Properties['description'] -and $template.description) { $alert.description = $template.description }
         $alert.severity = "$($template.severity)"
+        if ($template.PSObject.Properties['eventGroupingKind'] -and $template.eventGroupingKind -eq 'singleAlert') {
+            $alert.event_grouping_kind = 'singleAlert'
+        }
         if ($template.PSObject.Properties['recommendedActions'] -and $template.recommendedActions) {
             $alert.recommended_actions = $template.recommendedActions
         }
@@ -2304,6 +2343,15 @@ function Export-LdoCustomDetectionRule {
             $groups = @(if ($scope.PSObject.Properties['deviceGroups'] -and $scope.deviceGroups) { $scope.deviceGroups }
                 elseif ($scope.PSObject.Properties['scopeNames'] -and $scope.scopeNames) { $scope.scopeNames })
             if ($groups.Count -gt 0) { $spec.device_groups = $groups }
+            $workspaces = @(if ($scope.PSObject.Properties['logAnalyticsWorkspaceIds']) { $scope.logAnalyticsWorkspaceIds | Where-Object { $_ } })
+            if ($workspaces.Count -gt 0) { $spec.log_analytics_workspace_ids = $workspaces }
+        }
+
+        $config = if ($rule.detectionAction.PSObject.Properties['incidentConfiguration']) { $rule.detectionAction.incidentConfiguration } else { $null }
+        if ($config) {
+            $incident = ConvertTo-LdoDetectionIncident -Configuration $config
+            if ($incident.Unknown) { $todos += "alerts are also grouped by $($incident.Unknown -join ', '), which has no mapping." }
+            if ($incident.Spec.Count -gt 0) { $spec.incident = $incident.Spec }
         }
 
         if ($rule.detectionAction.PSObject.Properties['automatedActions'] -and $rule.detectionAction.automatedActions) {
@@ -2372,6 +2420,57 @@ function Export-LdoCustomDetectionRule {
 
     Write-LdoLog -Level INFO -Message "Exported $($written.Count) of $(@($rules).Count) rule(s) to $OutDir."
     return $written
+}
+
+# The look-back Graph gives a rule that names none, by its frequency.
+$script:LdoDetectionLookbacks = @{ PT1H = 'PT4H'; PT3H = 'PT12H'; PT12H = 'P2D'; PT24H = 'P30D'; P1D = 'P30D' }
+
+# What alerts can be grouped by, in the module's name (that of its entity mappings) and Graph's.
+$script:LdoDetectionGrouping = [ordered]@{
+    urls = 'url'; accounts = 'user'; files = 'file'; hosts = 'machine'; ips = 'ip'; processes = 'process'
+    mailboxes = 'mailbox'; mail_clusters = 'mailCluster'; mail_messages = 'mailMessage'
+    security_groups = 'securityGroup'; registry_values = 'registryValue'
+    cloud_applications = 'cloudApplication'; oauth_applications = 'oAuthApplication'
+    azure_resources = 'azureResource'; amazon_resources = 'amazonResource'
+    google_cloud_resources = 'googleCloudResource'; teams_messages = 'teamsMessage'; dns = 'dns'
+    ai_agents = 'aiAgent'
+}
+
+# How a rule's alerts become incidents, in the module's words, where that is not Defender's own way,
+# and what Graph groups by that the module has no name for.
+function ConvertTo-LdoDetectionIncident {
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)]$Configuration)
+
+    # Graph's several values in one text (user,machine), of which none is no value.
+    $flags = {
+        param($Value)
+        "$Value" -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -ne 'none' }
+    }
+    $spec = [ordered]@{}
+    $unknown = @()
+    if ($Configuration.PSObject.Properties['isExcludedFromIncidentCorrelation'] -and $Configuration.isExcludedFromIncidentCorrelation -eq $true) {
+        $spec.is_excluded_from_incident_correlation = $true
+    }
+    $grouping = if ($Configuration.PSObject.Properties['alertGroupingConfiguration']) { $Configuration.alertGroupingConfiguration } else { $null }
+    if ($grouping -and $grouping.PSObject.Properties['isEnabled'] -and $grouping.isEnabled -eq $true) {
+        $found = [ordered]@{}
+        if ($grouping.PSObject.Properties['lookbackDuration'] -and $grouping.lookbackDuration) { $found.lookback_duration = "$($grouping.lookbackDuration)" }
+        if ($grouping.PSObject.Properties['matchingMethod'] -and $grouping.matchingMethod) { $found.matching_method = "$($grouping.matchingMethod)" }
+        if ($found.matching_method -eq 'selected') {
+            $kinds = @(if ($grouping.PSObject.Properties['groupByEntities']) { & $flags $grouping.groupByEntities })
+            $entities = @(foreach ($kind in $kinds) { $script:LdoDetectionGrouping.Keys | Where-Object { $script:LdoDetectionGrouping[$_] -eq $kind } })
+            $unknown = @($kinds | Where-Object { $script:LdoDetectionGrouping.Values -notcontains $_ })
+            $fields = @(if ($grouping.PSObject.Properties['groupByAlertFields']) { & $flags $grouping.groupByAlertFields })
+            $custom = @(if ($grouping.PSObject.Properties['groupByCustomFields']) { $grouping.groupByCustomFields | Where-Object { $_ } })
+            if ($entities.Count -gt 0) { $found.group_by_entities = $entities }
+            if ($fields.Count -gt 0) { $found.group_by_alert_fields = $fields }
+            if ($custom.Count -gt 0) { $found.group_by_custom_fields = $custom }
+        }
+        $spec.alert_grouping = $found
+    }
+    return [pscustomobject]@{ Spec = $spec; Unknown = $unknown }
 }
 
 function Remove-LdoDetectionRuleId {
@@ -2549,6 +2648,9 @@ function ConvertTo-LdoDetectionRuleBody {
     if ($alert -and $alert.PSObject.Properties['recommended_actions'] -and $alert.recommended_actions) {
         $template.recommendedActions = $alert.recommended_actions
     }
+    if ($alert -and $alert.PSObject.Properties['event_grouping_kind'] -and $alert.event_grouping_kind) {
+        $template.eventGroupingKind = $alert.event_grouping_kind
+    }
     if ($alert -and $alert.PSObject.Properties['custom_details'] -and $alert.custom_details) {
         $details = [ordered]@{}
         foreach ($p in $alert.custom_details.PSObject.Properties) { $details[$p.Name] = $p.Value }
@@ -2590,6 +2692,32 @@ function ConvertTo-LdoDetectionRuleBody {
     if ($r.PSObject.Properties['device_groups'] -and $r.device_groups) {
         $detectionAction.organizationalScope = [ordered]@{ deviceGroups = @($r.device_groups) }
     }
+    if ($r.PSObject.Properties['log_analytics_workspace_ids'] -and $r.log_analytics_workspace_ids) {
+        if (-not $detectionAction.Contains('organizationalScope')) { $detectionAction.organizationalScope = [ordered]@{} }
+        $detectionAction.organizationalScope.logAnalyticsWorkspaceIds = @($r.log_analytics_workspace_ids)
+    }
+
+    if ($r.PSObject.Properties['incident'] -and $r.incident) {
+        $config = [ordered]@{
+            isExcludedFromIncidentCorrelation = [bool]($r.incident.PSObject.Properties['is_excluded_from_incident_correlation'] -and $r.incident.is_excluded_from_incident_correlation)
+        }
+        $grouping = if ($r.incident.PSObject.Properties['alert_grouping']) { $r.incident.alert_grouping } else { $null }
+        if ($null -ne $grouping) {
+            $given = { param($Name) if ($grouping.PSObject.Properties[$Name]) { $grouping.$Name } }
+            $kinds = @(foreach ($name in @(& $given 'group_by_entities')) { if ($name) { $script:LdoDetectionGrouping[$name] ?? $name } })
+            $fields = @(foreach ($name in @(& $given 'group_by_alert_fields')) { if ($name) { $name } })
+            $enabled = & $given 'is_enabled'
+            $config.alertGroupingConfiguration = [ordered]@{
+                isEnabled = if ($null -eq $enabled) { $true } else { [bool]$enabled }
+                lookbackDuration = (& $given 'lookback_duration') ?? 'PT5H'
+                matchingMethod = (& $given 'matching_method') ?? 'allEntities'
+                groupByEntities = if ($kinds) { $kinds -join ',' } else { 'none' }
+                groupByAlertFields = if ($fields) { $fields -join ',' } else { 'none' }
+                groupByCustomFields = @(foreach ($name in @(& $given 'group_by_custom_fields')) { if ($name) { $name } })
+            }
+        }
+        $detectionAction.incidentConfiguration = $config
+    }
 
     if ($r.PSObject.Properties['automated_actions'] -and $r.automated_actions) {
         $actions = [ordered]@{}
@@ -2609,6 +2737,7 @@ function ConvertTo-LdoDetectionRuleBody {
         queryCondition = [ordered]@{ queryText = "$($r.query)" }
         schedule = [ordered]@{ frequency = if ($r.PSObject.Properties['frequency'] -and $r.frequency) { "$($r.frequency)" } else { 'PT24H' } }
     }
+    if ($r.PSObject.Properties['lookback'] -and $r.lookback) { $body.schedule.lookback = "$($r.lookback)" }
     if ($r.PSObject.Properties['description'] -and $r.description) { $body.description = $r.description }
     $body.detectionAction = $detectionAction
 
