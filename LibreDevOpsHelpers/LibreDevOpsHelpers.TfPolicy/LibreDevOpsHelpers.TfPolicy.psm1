@@ -289,7 +289,14 @@ function Read-LdoTfPolicyFile {
     # Internal. A policy or test file: its text, and the blocks in it.
     param([string]$Path)
 
-    $text = [System.IO.File]::ReadAllText($Path)
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    try { $text = [System.Text.UTF8Encoding]::new($false, $true).GetString($bytes) }
+    catch [System.Text.DecoderFallbackException] {
+        # In Latin-1 each byte is one character, so the place of the byte is a place in the text.
+        throw New-LdoHclError -Text ([System.Text.Encoding]::Latin1.GetString($bytes)) -At $_.Exception.Index -Message 'this is not UTF-8 text'
+    }
+    # The mark some editors put at the start of a file is no part of its text.
+    if ($text.StartsWith([char]0xFEFF)) { $text = $text.Substring(1) }
     return [pscustomobject]@{ Path = $Path; Text = $text; Blocks = (Read-LdoHclBody -Text $text -File).Blocks }
 }
 
@@ -322,7 +329,8 @@ function Copy-LdoTfPolicySet {
     @(Get-ChildItem -LiteralPath $TestFolder -File -Filter '*.policytest.hcl')
     foreach ($file in $files) {
         $copy = Copy-LdoTfPolicyFile -Path $file.FullName -Below $Destination
-        $read = Read-LdoTfPolicyFile -Path $file.FullName
+        try { $read = Read-LdoTfPolicyFile -Path $file.FullName }
+        catch [System.FormatException] { throw "$($file.Name) $($_.Exception.Message)" }
         $text = $read.Text
 
         $plugins = $read.Blocks | Where-Object Type -In 'policy', 'policytest' | ForEach-Object { $_.Blocks } |
@@ -1020,9 +1028,9 @@ function Format-LdoTfPolicy {
         if ($unreadable -and -not $Check) { Assert-LdoLastExitCode -Operation 'terraform fmt' }
 
         $changed = @(foreach ($one in $copies) {
-                $text = [System.IO.File]::ReadAllText($one.Copy)
-                if ($text -cne [System.IO.File]::ReadAllText($one.File)) {
-                    if (-not $Check) { [System.IO.File]::WriteAllText($one.File, $text) }
+                if ([System.IO.File]::ReadAllText($one.Copy) -cne [System.IO.File]::ReadAllText($one.File)) {
+                    # The bytes, as text would lose what is not UTF-8.
+                    if (-not $Check) { [System.IO.File]::WriteAllBytes($one.File, [System.IO.File]::ReadAllBytes($one.Copy)) }
                     $one.File
                 }
             })

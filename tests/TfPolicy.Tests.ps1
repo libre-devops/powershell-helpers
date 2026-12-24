@@ -124,6 +124,20 @@ Describe 'Invoke-LdoTfPolicyLint' {
         "$found" | Should -BeExactly ($wanted -join "`n")
     }
 
+    It 'says that a file is not UTF-8, and where' {
+        $root = New-PolicyFolder $good
+        [System.IO.File]::AppendAllText("$root/modules.policytest.hcl", "`n# caf$([char]0xE9)`n", [System.Text.Encoding]::Latin1)
+        Clear-LdoFinding
+        { Invoke-LdoTfPolicyLint -PolicyPath $root } | Should -Throw '*1 fault(s)*'
+        (Get-LdoFinding).Detail | Should -BeExactly 'modules.policytest.hcl:20: file_unreadable: this is not UTF-8 text'
+    }
+
+    It 'reads a file that starts with the mark of UTF-8' {
+        $root = New-PolicyFolder $good
+        [System.IO.File]::WriteAllText("$root/modules.policy.hcl", $good.'modules.policy.hcl', [System.Text.UTF8Encoding]::new($true))
+        { Invoke-LdoTfPolicyLint -PolicyPath $root } | Should -Not -Throw
+    }
+
     It 'refuses a rule there is not, and names those there are' {
         { Invoke-LdoTfPolicyLint -PolicyPath (New-PolicyFolder $good) -ExcludeRule 'enforce' } | Should -Throw 'Unknown rule: enforce. The rules are enforce_missing,*'
     }
@@ -267,6 +281,14 @@ Describe 'Proving a condition in a copy' {
         }
         Get-Content -LiteralPath "$($copy.Policies)/a.policy.hcl" -Raw |
             Should -BeExactly "module_policy `"a`" `"b`" {`n  enforce {`n    error_message = `"-`"`n`n`n`n    info_message  = `"-`" # why`n    condition     = true`n  }`n}`n"
+    }
+
+    It 'names a file it cannot read' {
+        $root = New-PolicyFolder $good
+        [System.IO.File]::AppendAllText("$root/modules.policy.hcl", "# caf$([char]0xE9)`n", [System.Text.Encoding]::Latin1)
+        Mock -ModuleName LibreDevOpsHelpers.TfPolicy Assert-LdoTfPolicy { }
+        Mock -ModuleName LibreDevOpsHelpers.TfPolicy Invoke-LdoTfPolicyCommand { [pscustomobject]@{ ExitCode = 0; Text = '' } }
+        { Invoke-InModule Invoke-LdoTfPolicyTest @{ PolicyPath = $root } } | Should -Throw '*: modules.policy.hcl line 9: this is not UTF-8 text.'
     }
 
     It 'says so when the tests do not pass in the copy, instead of calling that a proof' {
@@ -510,6 +532,20 @@ Describe 'Format-LdoTfPolicy' {
         { Invoke-InModule Format-LdoTfPolicy @{ PolicyPath = $root; Check = $true; SoftFail = $true } } | Should -Not -Throw
         { Invoke-InModule Format-LdoTfPolicy @{ PolicyPath = $root } } | Should -Throw '*terraform fmt*'
         [System.IO.File]::ReadAllText("$root/a.policy.hcl") | Should -BeExactly "a = `"open`n"
+    }
+
+    It 'leaves what is not UTF-8 in a file as it is' {
+        $latin = [System.Text.Encoding]::Latin1
+        $root = New-PolicyFolder @{ 'a.policy.hcl' = '' }
+        [System.IO.File]::WriteAllText("$root/a.policy.hcl", "# caf$([char]0xE9)`n  a = 1`n", $latin)
+        Mock -ModuleName LibreDevOpsHelpers.TfPolicy terraform {
+            $copy = (Get-ChildItem -LiteralPath $args[-1] -Recurse -Filter '*.tf').FullName
+            $latin = [System.Text.Encoding]::Latin1
+            [System.IO.File]::WriteAllText($copy, [System.IO.File]::ReadAllText($copy, $latin).Replace('  a', 'a'), $latin)
+            $global:LASTEXITCODE = 0
+        }
+        Invoke-InModule Format-LdoTfPolicy @{ PolicyPath = $root }
+        [System.IO.File]::ReadAllText("$root/a.policy.hcl", $latin) | Should -BeExactly "# caf$([char]0xE9)`na = 1`n"
     }
 
     It 'does not hand terraform the PWD of the shell, which may be a link' {

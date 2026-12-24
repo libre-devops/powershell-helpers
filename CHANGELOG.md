@@ -12,6 +12,9 @@ All notable changes to LibreDevOpsHelpers are recorded here.
 - `Invoke-LdoTfPolicyTest` does not run tests in a linked folder, which `Invoke-LdoTfPolicyLint` says
   is not checked.
 - `Invoke-LdoTfPolicyLint` reports an empty name, such as `input ""`.
+- `Format-LdoTfPolicy` leaves what is not UTF-8 in a file as it is. It wrote U+FFFD in its place.
+- `Invoke-LdoTfPolicyLint` reports a file that is not UTF-8, and `Invoke-LdoTfPolicyTest` names the
+  file it cannot read.
 
 ## 3.8.0
 

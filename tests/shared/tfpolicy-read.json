@@ -317,6 +317,24 @@
       ]
     },
     {
+      "name": "a template in a label",
+      "text": "block \"x${\"y\"}z\" {\n  a = 1\n}\n",
+      "attributes": {},
+      "blocks": [
+        {
+          "type": "block",
+          "labels": [
+            "x${\"y\"}z"
+          ],
+          "line": 1,
+          "attributes": {
+            "a": "1"
+          },
+          "blocks": []
+        }
+      ]
+    },
+    {
       "name": "comments of all three kinds",
       "text": "a = 1 # one\nb = 2 // two\n/* { */ c = 3\n/* over\n   lines } */\nd = 4\n",
       "attributes": {
@@ -473,9 +491,19 @@
       "error": "line 2: a string is not closed"
     },
     {
+      "name": "an open template in a label",
+      "text": "a = 1\nblock \"x${y\" \"z\" {\n  b = 2\n}\n",
+      "error": "line 2: a string is not closed"
+    },
+    {
       "name": "an open bracket",
       "text": "a = 1\n\nb = (1\n",
       "error": "line 3: a bracket is not closed"
+    },
+    {
+      "name": "an open template inside a bracket",
+      "text": "a = [\n  \"${b\n",
+      "error": "line 2: a bracket is not closed"
     },
     {
       "name": "an open block",
