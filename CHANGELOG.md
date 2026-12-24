@@ -2,7 +2,7 @@
 
 All notable changes to LibreDevOpsHelpers are recorded here.
 
-## Unreleased
+## 3.8.0
 
 ### Added
 - Terraform policy (`tfpolicy`), HashiCorp's policy language for Terraform:
