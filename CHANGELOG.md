@@ -2,7 +2,7 @@
 
 All notable changes to LibreDevOpsHelpers are recorded here.
 
-## Unreleased
+## 3.8.1
 
 ### Fixed
 - `Invoke-LdoTerraformGraphImportFromPlan` imports the rules. It gave Terraform a folder named
