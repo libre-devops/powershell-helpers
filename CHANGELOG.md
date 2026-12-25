@@ -2,6 +2,13 @@
 
 All notable changes to LibreDevOpsHelpers are recorded here.
 
+## 3.9.0
+
+### Added
+- `Set-LdoSecret`, `Get-LdoSecret`, `Test-LdoSecret` and `Remove-LdoSecret` keep passwords and tokens in
+  Windows Credential Manager, the macOS keychain or the Linux keyring. The ldo CLI reads the same ones,
+  from 0.23.0. On Windows, `Get-LdoSecret -Target` also reads a credential that another program saved.
+
 ## 3.8.2
 
 ### Fixed
