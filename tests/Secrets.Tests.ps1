@@ -42,9 +42,21 @@ BeforeAll {
         [string]$Broken      # what every call fails with, as it does for a service
         [bool]$Forgets       # what is written is not kept
         [bool]$Undeletes     # what is deleted stays
+        [int]$MixesUp        # how many of the next changes are right when read at once, and undone when it settles
+        [object]$Undone
         [string]$Held        # the lock that is held now
         [System.Collections.Generic.List[string]]$Calls = [System.Collections.Generic.List[string]]::new()  # each with its lock
         [System.IDisposable] Turn([string]$name) { return [FakeTurn]::new($this, $name) }
+        [void] Settle() {
+            $this.Calls.Add("settle $($this.Held)")
+            if ($null -ne $this.Undone) { $this.Kept = $this.Undone }
+            $this.Undone = $null
+        }
+        [void] Change() {
+            if ($this.MixesUp -le 0) { return }
+            $this.MixesUp--
+            $this.Undone = [System.Collections.Generic.Dictionary[string, byte[]]]::new($this.Kept)
+        }
         [byte[]] Read([string]$target) {
             $this.Check('read')
             if ($this.Kept.ContainsKey($target)) { return $this.Kept[$target] }
@@ -54,11 +66,13 @@ BeforeAll {
             $this.Check('write')
             if ($blob.Length -gt 2560) { throw [System.ComponentModel.Win32Exception]::new(1783) }
             $this.User = $user
+            $this.Change()
             if (-not $this.Forgets) { $this.Kept[$target] = $blob }
         }
         [bool] Delete([string]$target) {
             $this.Check('delete')
             $found = $this.Kept.ContainsKey($target)
+            $this.Change()
             if (-not $this.Undeletes) { $null = $this.Kept.Remove($target) }
             return $found
         }
@@ -276,13 +290,32 @@ Describe 'What this and the ldo CLI share' {
         $store.Save('snow-dev', 'p4ss')
         $store.Delete('snow-dev') | Should -BeTrue
         $store.Delete('snow-dev') | Should -BeFalse
-        $over.Calls | Should -BeExactly @("write $lock", "read $lock", "delete $lock", "read $lock", "delete $lock")
+        $over.Calls | Should -BeExactly @("write $lock", "settle $lock", "read $lock", "delete $lock", "settle $lock", "read $lock", "delete $lock")
         # Reading needs no turn, and one that fails is given up.
         $over.Calls.Clear()
         $store.Load('snow-dev') | Should -Be ''
         $over.Broken = 'A specified logon session does not exist.'
         foreach ($call in { $store.Save('snow-dev', 'p4ss') }, { $store.Delete('snow-dev') }, { $store.Load('snow-dev') }) { $null = Get-Failure $call }
         $over.Calls | Should -BeExactly @('read ', "write $lock", "delete $lock", 'read ')
+    }
+
+    It 'changes a credential again until Windows has it, as the ldo CLI does: <Name>' -ForEach $turns {
+        $over = Get-Fake windows
+        $store = Get-Store windows $over
+        $over.MixesUp = $Case.tries - 1
+        $store.Save('snow-dev', 'p4ss')
+        $store.Load('snow-dev') | Should -BeExactly 'p4ss'
+        $over.MixesUp = $Case.tries - 1
+        $store.Delete('snow-dev') | Should -BeTrue
+        $store.Load('snow-dev') | Should -Be ''
+        @($over.Calls -clike 'write *').Count | Should -Be $Case.tries
+        @($over.Calls -clike 'delete *').Count | Should -Be $Case.tries
+        # It does not try for ever, and says so.
+        $over.MixesUp = $Case.tries
+        Get-Failure { $store.Save('snow-dev', 'p4ss') } | Should -BeLike '*did not keep the secret*'
+        $store.Save('snow-dev', 'p4ss')
+        $over.MixesUp = $Case.tries
+        Get-Failure { $store.Delete('snow-dev') } | Should -BeLike "*still has a secret called 'snow-dev'*"
     }
 }
 
@@ -335,7 +368,7 @@ Describe 'Every store' {
         $over = Get-Fake windows
         $over.Kept['ldo:snow-dev'] = [byte[]](65, 0)
         $over.Undeletes = $true
-        Get-Failure { (Get-Store windows $over).Delete('snow-dev') } | Should -BeLike "*had more than one secret called 'snow-dev', and still has one*"
+        Get-Failure { (Get-Store windows $over).Delete('snow-dev') } | Should -BeLike "*still has a secret called 'snow-dev' (*run the same again*"
     }
 
     It 'says when what is kept is not text' {

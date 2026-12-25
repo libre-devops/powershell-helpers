@@ -44,6 +44,7 @@ class LdoSecretStore {
     [string]$Title      # what a sentence calls it
     [string]$Hint       # what to do where it cannot be reached
     [int]$Limit         # the most bytes one secret can be
+    [int]$Tries = 1     # how often a change is made, until it is there to see
     [System.Text.Encoding]$Encoding = [System.Text.UTF8Encoding]::new($false, $true)
 
     # Each system's own: the bytes kept as a name or null, keeping them, and removing one
@@ -55,6 +56,9 @@ class LdoSecretStore {
     # Held while an entry is changed and checked, until it is disposed of: nothing, for a store
     # that takes changes from several commands at once.
     [System.IDisposable] Turn() { return $null }
+
+    # The bytes kept as a name, or null, once a change to it can be seen.
+    [byte[]] ReadBack([string]$name) { return $this.ReadBytes($name) }
 
     static [bool] IsName([string]$name) {
         # Safe wherever it goes: a credential's name, a command's argument, a line security reads.
@@ -88,33 +92,32 @@ class LdoSecretStore {
     [void] Save([string]$name, [string]$secret) {
         $null = [LdoSecretStore]::CheckedName($name)
         $data = $this.Bytes($secret)
-        $kept = ''
         $turn = $this.Turn()
         try {
-            $this.WriteBytes($name, $data)
-            $kept = $this.Load($name)
+            foreach ($try in 1..$this.Tries) {
+                $this.WriteBytes($name, $data)
+                $kept = $this.ReadBack($name)
+                if ($null -ne $kept -and [System.Linq.Enumerable]::SequenceEqual($kept, $data)) { return }
+            }
         }
         finally { if ($null -ne $turn) { $turn.Dispose() } }
-        if (-not [string]::Equals($kept, $secret, [System.StringComparison]::Ordinal)) {
-            throw [LdoSecretError]::new("$($this.Title) did not keep the secret as it was given",
-                "another entry may have the same name: Remove-LdoSecret $name, then save it again")
-        }
+        throw [LdoSecretError]::new("$($this.Title) did not keep the secret as it was given",
+            "another entry may have the same name: Remove-LdoSecret $name, then save it again")
     }
 
     # Remove a secret. True when there was one, and now there is not.
     [bool] Delete([string]$name) {
         $null = [LdoSecretStore]::CheckedName($name)
-        $left = $null
         $turn = $this.Turn()
         try {
-            if (-not $this.RemoveOne($name)) { return $false }
-            $left = $this.ReadBytes($name)
+            foreach ($try in 1..$this.Tries) {
+                if (-not $this.RemoveOne($name)) { return $try -gt 1 }
+                if ($null -eq $this.ReadBack($name)) { return $true }
+            }
         }
         finally { if ($null -ne $turn) { $turn.Dispose() } }
-        if ($null -ne $left) {
-            throw [LdoSecretError]::new("$($this.Title) had more than one secret called '$name', and still has one", 'run the same again to remove the next')
-        }
-        return $true
+        throw [LdoSecretError]::new("$($this.Title) still has a secret called '$name'",
+            'there may be more than one: run the same again to remove the next')
     }
 
     # A secret as this store keeps it. One that it would not give back is an error.
@@ -239,6 +242,11 @@ namespace LibreDevOpsHelpers
             throw new Win32Exception(error);
         }
 
+        // Wait until a read shows what Windows keeps. While another program changes a credential,
+        // reads come from memory, which can differ from what is on the disk. On the slowest machine
+        // it was measured on, that was over in 50 ms.
+        public void Settle() { Thread.Sleep(250); }
+
         // Wait for whoever holds the lock called name, and hold it until this is disposed of. It
         // guards against a rare fault, so one that cannot be had, as when a program that has it
         // hangs, is done without.
@@ -275,6 +283,14 @@ namespace LibreDevOpsHelpers
 class LdoWindowsSecretStore : LdoSecretStore {
     # Generic credentials called <service>:<name>. The secret is UTF-16, as Windows' own tools
     # write it, so one added by hand in Credential Manager, or with cmdkey, is read as well.
+    #
+    # Windows mixes up credentials that several programs change at the same moment, whichever
+    # credentials they are: one that was saved can be gone, and one that was removed back, and a
+    # program that looks at once is told that all is well. Of those that six programs saved at
+    # once, 3 in 100 were lost, and of those they removed, 14 in 100 (Windows 11 build 26300, and
+    # Windows Server 2022 and 2025 do it too). So the tools that share these entries take turns to
+    # change them, and as no other program does, each change is looked at once Windows has settled,
+    # and made again when it is not there.
     [object]$Api
 
     LdoWindowsSecretStore([string]$service, [object]$api) {
@@ -283,16 +299,18 @@ class LdoWindowsSecretStore : LdoSecretStore {
         $this.Title = 'Windows Credential Manager'
         $this.Hint = 'it needs a normal sign-in to Windows, which a service or an SSH session may not have'
         $this.Limit = 2560  # CRED_MAX_CREDENTIAL_BLOB_SIZE
+        $this.Tries = 5
         $this.Encoding = [System.Text.UnicodeEncoding]::new($false, $false, $true)
     }
 
     [byte[]] ReadBytes([string]$name) { return $this.ReadTarget("$($this.Service):$name") }
 
-    # The lock that every tool which shares these entries changes them under. Windows mixes up
-    # credentials that several programs change at the same moment, after telling each that it is
-    # done: on Windows 11 (26300), of those that six saved at once, 3 in 100 were gone a moment
-    # later, and of those that six removed, 14 in 100 were back.
     [System.IDisposable] Turn() { return $this.Api.Turn("Local\$($this.Service)-keychain") }
+
+    [byte[]] ReadBack([string]$name) {
+        $this.Api.Settle()
+        return $this.ReadBytes($name)
+    }
 
     [void] WriteBytes([string]$name, [byte[]]$data) {
         try { $this.Api.Write("$($this.Service):$name", $name, $data) }
