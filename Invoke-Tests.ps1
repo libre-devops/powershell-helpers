@@ -11,12 +11,21 @@
 .PARAMETER SkipAnalyzer
     Skip the PSScriptAnalyzer pass and run only Pester.
 
+.PARAMETER Path
+    The test file or folder to run: ./tests when left out.
+
 .EXAMPLE
     ./Invoke-Tests.ps1
+
+.EXAMPLE
+    ./Invoke-Tests.ps1 -SkipAnalyzer -Path ./tests/Secrets.Tests.ps1
 #>
 [CmdletBinding()]
 param(
-    [switch]$SkipAnalyzer
+    [switch]$SkipAnalyzer,
+
+    [ValidateScript({ Test-Path -LiteralPath $_ })]
+    [string]$Path = (Join-Path $PSScriptRoot 'tests')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -84,7 +93,7 @@ Install-IfMissing -Name 'Pester' -MinimumVersion '5.5.0'
 Import-Module Pester
 
 $config = New-PesterConfiguration
-$config.Run.Path = Join-Path $root 'tests'
+$config.Run.Path = $Path
 $config.Output.Verbosity = 'Detailed'
 $config.Run.Exit = $true
 

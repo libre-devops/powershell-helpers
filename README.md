@@ -41,6 +41,10 @@ Import-Module LibreDevOpsHelpers.Terraform
   with `Set-LdoLogFormat -Format Text`, or to the older flat record with
   `Set-LdoLogFormat -Format Json`. Control verbosity with `Set-LdoLogLevel`. Both default to the
   `LDO_LOG_FORMAT` / `LDO_LOG_LEVEL` environment variables when set.
+- Requests go through the proxy that `HTTPS_PROXY` names, apart from the hosts in `NO_PROXY`. For one
+  that wants NTLM or Kerberos, run [Px](https://github.com/genotrance/px) or
+  [cntlm](https://cntlm.sourceforge.net/) on your machine and name that:
+  `$env:HTTPS_PROXY = 'http://127.0.0.1:3128'`.
 
 ## Quick start
 
@@ -87,6 +91,32 @@ General purpose helpers shared across the toolkit.
 - `Get-LdoPublicIpAddress`, `Get-LdoOperatingSystem`
 - `New-LdoPassword`, `New-LdoRandomSequence`
 - `ConvertTo-LdoBoolean`, `ConvertTo-LdoNull`
+
+### Secrets
+Passwords and tokens kept in the operating system's own store: Windows Credential Manager, the macOS
+keychain or the Linux keyring. The ldo CLI reads the same ones, so `ldo secret set snow-dev` and
+`Set-LdoSecret snow-dev` save the same secret.
+- `Set-LdoSecret` asks for a secret without showing it, saves it and reads it back.
+- `Get-LdoSecret` returns it as a SecureString, or as text with `-AsPlainText`.
+- `Test-LdoSecret` says whether one is saved, and `Remove-LdoSecret` removes it.
+
+```powershell
+Set-LdoSecret snow-dev
+Get-LdoServiceNowSecurityIncident -Mine -Credential ([pscredential]::new('ana', (Get-LdoSecret snow-dev)))
+
+# Windows only: a credential that another program saved, by the name 'cmdkey /list' shows for it.
+Get-LdoSecret -Target 'git:https://github.com' -AsPlainText
+```
+
+| On | It is kept in | Needs |
+| --- | --- | --- |
+| Windows | Credential Manager, as a generic credential called `ldo:snow-dev` | nothing |
+| macOS 10.15 or later | your login keychain, as the account `snow-dev` of the service `ldo` | nothing |
+| Linux | the Secret Service: GNOME Keyring, KWallet, or KeePassXC with its Secret Service integration on | `secret-tool` (`libsecret-tools` on Debian and Ubuntu, `libsecret` on Fedora and RHEL) and an unlocked keyring |
+
+Only your own account can read them, but any program running as you can. They keep a secret out of
+files and shell history. They do not protect it from malware on your machine. WSL, containers and
+build agents usually have no keyring running: pass the secret in there as before.
 
 ### Json
 JSON read as people write it: keys kept in order and case-sensitive, every digit of a big number
@@ -385,7 +415,7 @@ New-LdoServiceNowSecurityIncident 'Phishing email reported by finance' -Field @{
 Sign in with `-Credential`, or as an OAuth application with `-ClientId` and `-ClientSecret` (a
 SecureString), or as a person through that application with all three. Left out, they are read
 from `SNOW_INSTANCE_USERNAME`, `SNOW_INSTANCE_PASSWORD`, `SNOW_CLIENT_ID` and `SNOW_CLIENT_SECRET`.
-Nothing is kept or logged.
+Nothing is kept or logged. To keep the password between sessions, see [Secrets](#secrets).
 
 ### Kql
 Custom detection rules and KQL, offline. Each is the twin of an `ldo xdr detections` command, and

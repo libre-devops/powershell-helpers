@@ -50,3 +50,33 @@ jobs:
 
       - name: Run analyzer and tests
         run: ./Invoke-Tests.ps1
+
+      # Linux has no keyring until one is started, so the run above skips the tests that use one.
+      - name: Test Secrets with a Linux keyring
+        shell: bash
+        env:
+          LDO_TEST_KEYRING: '1'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gnome-keyring libsecret-tools
+          dbus-run-session -- sh -c '
+            echo test | gnome-keyring-daemon --unlock --components=secrets > /dev/null
+            pwsh ./Invoke-Tests.ps1 -SkipAnalyzer -Path ./tests/Secrets.Tests.ps1'
+
+  # Secrets uses a different store on each operating system, so its tests run on each.
+  secrets:
+    name: 'Secrets (${{ matrix.os }})'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run the Secrets tests
+        run: ./Invoke-Tests.ps1 -SkipAnalyzer -Path ./tests/Secrets.Tests.ps1
