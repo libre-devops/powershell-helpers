@@ -2770,10 +2770,29 @@ class LdoPolicyDefinition {
             throw [LdoPolicyError]::new("$($this.Name): parameter $name is a $([LdoPolicyValue]::Str($type)), not $([LdoPolicyValue]::Repr($value))")
         }
         $allowed = [LdoPolicyValue]::Get($spec, 'allowedValues')
-        if ([LdoPolicyValue]::IsList($allowed) -and -not [LdoPolicyValue]::InList($value, $allowed)) {
-            $shown = ($allowed | ForEach-Object { [LdoPolicyValue]::Json($_, -2, 0) }) -join ', '
-            throw [LdoPolicyError]::new("$($this.Name): $([LdoPolicyValue]::Json($value, -2, 0)) is not an allowed value of $name", "its allowed values, compared exactly: $shown")
+        if (-not [LdoPolicyValue]::IsList($allowed)) { return }
+        $refused = [LdoPolicyDefinition]::NotAllowed($value, $allowed)
+        if ($refused.Count -eq 0) { return }
+        $found = ($refused | ForEach-Object { [LdoPolicyValue]::Json($_, -2, 0) }) -join ', '
+        $shown = ($allowed | ForEach-Object { [LdoPolicyValue]::Json($_, -2, 0) }) -join ', '
+        $verdict = if ($refused.Count -eq 1) { 'is not an allowed value' } else { 'are not allowed values' }
+        throw [LdoPolicyError]::new("$($this.Name): $found $verdict of $name", "its allowed values, compared exactly: $shown")
+    }
+
+    static [System.Collections.Generic.List[object]] NotAllowed([object]$value, [object]$allowed) {
+        # What of a value is not allowed. An Array parameter's allowed values are those of its
+        # items, so a list may hold any of them, and what is refused is each item that is not one.
+        # An empty list of allowed values limits nothing: definitions of Microsoft's own have one.
+        $refused = [System.Collections.Generic.List[object]]::new()
+        if ($allowed.Count -eq 0 -or [LdoPolicyValue]::InList($value, $allowed)) { return $refused }
+        if (-not [LdoPolicyValue]::IsList($value)) {
+            $refused.Add($value)
+            return $refused
         }
+        foreach ($item in $value) {
+            if (-not [LdoPolicyValue]::InList($item, $allowed)) { $refused.Add($item) }
+        }
+        return $refused
     }
 }
 

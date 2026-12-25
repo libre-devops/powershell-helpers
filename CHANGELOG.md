@@ -2,6 +2,14 @@
 
 All notable changes to LibreDevOpsHelpers are recorded here.
 
+## Unreleased
+
+### Fixed
+- `Test-LdoAzurePolicyDefinition` and `Invoke-LdoAzurePolicyTest` check each item of a list parameter
+  against its allowed values, as Azure does. They compared the list as a whole, and refused 48 of
+  Microsoft's built-in definitions with their own defaults. An empty list of allowed values, which one
+  more has, limits nothing.
+
 ## 3.8.1
 
 ### Fixed

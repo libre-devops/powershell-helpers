@@ -83,6 +83,13 @@ BeforeAll {
             then = [ordered]@{ effect = 'deny' }
         }
     }
+    # A definition with a list parameter, whose items are each one of its allowed values.
+    $script:Zones = [ordered]@{
+        name = 'zones'
+        mode = 'All'
+        parameters = [ordered]@{ zones = [ordered]@{ type = 'Array'; allowedValues = @('1', '2', '3'); defaultValue = @() } }
+        policyRule = $script:PublicBlobs.policyRule
+    }
 }
 
 Describe 'LibreDevOpsHelpers.AzurePolicy' {
@@ -199,13 +206,19 @@ properties:
         @{ Name = 'no resources'; Arguments = @{ Definition = 'PublicBlobs' }; Message = '*no resources to evaluate*' }
         @{ Name = 'a parameter the definition has not'; Arguments = @{ Definition = 'RequireTag'; Resource = 'storage'; Parameter = @{ nope = 1 } }; Message = 'require-tag has no parameter nope (its parameters: tagName, effect)' }
         @{ Name = 'a value outside the allowed values, compared exactly'; Arguments = @{ Definition = 'RequireTag'; Resource = 'storage'; Parameter = @{ effect = 'deny' } }; Message = 'require-tag: "deny" is not an allowed value of effect (its allowed values, compared exactly: "Deny", "Audit", "Disabled")' }
+        @{ Name = 'an item outside the allowed values of a list'; Arguments = @{ Definition = 'Zones'; Resource = 'storage'; Parameter = @{ zones = @('1', '4') } }; Message = 'zones: "4" is not an allowed value of zones (its allowed values, compared exactly: "1", "2", "3")' }
+        @{ Name = 'items outside the allowed values of a list'; Arguments = @{ Definition = 'Zones'; Resource = 'storage'; Parameter = @{ zones = @('4', '1', '5') } }; Message = 'zones: "4", "5" are not allowed values of zones (its allowed values, compared exactly: "1", "2", "3")' }
         @{ Name = 'a value of the wrong type'; Arguments = @{ Definition = 'RequireTag'; Resource = 'storage'; Parameter = @{ tagName = 3 } }; Message = 'require-tag: parameter tagName is a String, not 3' }
         @{ Name = 'a time that is not one'; Arguments = @{ Definition = 'PublicBlobs'; Resource = 'storage'; Now = 'soon' }; Message = "-Now takes a date and time, not 'soon'*" }
         @{ Name = 'a resource without a type'; Arguments = @{ Definition = 'PublicBlobs'; Resource = @{ name = 'x' } }; Message = 'resource 1 has no type*' }
     ) {
         $arguments = @{} + $Arguments
         if ($arguments.Definition -is [string]) {
-            $arguments.Definition = if ($arguments.Definition -ceq 'RequireTag') { ConvertFrom-LdoJson -Content $script:RequireTag } else { $script:PublicBlobs }
+            $arguments.Definition = switch -CaseSensitive ($arguments.Definition) {
+                'RequireTag' { ConvertFrom-LdoJson -Content $script:RequireTag }
+                'Zones' { $script:Zones }
+                default { $script:PublicBlobs }
+            }
         }
         if ($arguments.Resource -is [string]) { $arguments.Resource = New-StorageAccount }
         { Test-LdoAzurePolicyDefinition @arguments -Alias $script:Aliases 3>$null } | Should -Throw $Message
