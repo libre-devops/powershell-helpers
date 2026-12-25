@@ -9,6 +9,7 @@ BeforeDiscovery {
     $script:macReads = @(Get-SharedCase macos-read)
     $script:lengths = @(Get-SharedCase length)
     $script:names = @(Get-SharedCase name)
+    $script:turns = @(Get-SharedCase windows-turn)
     # Windows and macOS always have the real one. Linux has where a keyring is running, which
     # LDO_TEST_KEYRING=1 says: a build machine or WSL has none unless it starts one.
     $script:noStore = -not ($IsWindows -or $IsMacOS -or $env:LDO_TEST_KEYRING -ceq '1')
@@ -25,30 +26,46 @@ BeforeAll {
     # https://github.com/apple-oss-distributions/Security (SecurityTool) and
     # https://gitlab.gnome.org/GNOME/libsecret (tool/secret-tool.c).
 
+    class FakeTurn : System.IDisposable {
+        [object]$Over
+        FakeTurn([object]$over, [string]$name) {
+            if ($over.Held) { throw 'a turn is taken while another is held' }
+            $this.Over = $over
+            $over.Held = $name
+        }
+        [void] Dispose() { $this.Over.Held = '' }
+    }
+
     class FakeCredentialManager {
         [System.Collections.Generic.Dictionary[string, byte[]]]$Kept = [System.Collections.Generic.Dictionary[string, byte[]]]::new()
         [string]$User
         [string]$Broken      # what every call fails with, as it does for a service
         [bool]$Forgets       # what is written is not kept
         [bool]$Undeletes     # what is deleted stays
+        [string]$Held        # the lock that is held now
+        [System.Collections.Generic.List[string]]$Calls = [System.Collections.Generic.List[string]]::new()  # each with its lock
+        [System.IDisposable] Turn([string]$name) { return [FakeTurn]::new($this, $name) }
         [byte[]] Read([string]$target) {
-            $this.Check()
+            $this.Check('read')
             if ($this.Kept.ContainsKey($target)) { return $this.Kept[$target] }
             return $null
         }
         [void] Write([string]$target, [string]$user, [byte[]]$blob) {
-            $this.Check()
+            $this.Check('write')
             if ($blob.Length -gt 2560) { throw [System.ComponentModel.Win32Exception]::new(1783) }
             $this.User = $user
             if (-not $this.Forgets) { $this.Kept[$target] = $blob }
         }
         [bool] Delete([string]$target) {
-            $this.Check()
+            $this.Check('delete')
             $found = $this.Kept.ContainsKey($target)
             if (-not $this.Undeletes) { $null = $this.Kept.Remove($target) }
             return $found
         }
-        [void] Check() { if ($this.Broken) { throw [System.InvalidOperationException]::new($this.Broken) } }
+        [void] Check([string]$call) {
+            $this.Calls.Add("$call $($this.Held)")
+            if ($this.Broken) { throw [System.InvalidOperationException]::new($this.Broken) }
+        }
     }
 
     class FakeCommand {
@@ -248,8 +265,24 @@ Describe 'What this and the ldo CLI share' {
             foreach ($call in { $store.Load($Case.value) }, { $store.Save($Case.value, 's') }, { $store.Delete($Case.value) }) {
                 Get-Failure $call | Should -BeLike "a secret's name is lowercase letters*"
             }
-            if ($kind -cne 'windows') { $over.Calls.Count | Should -Be 0 }
+            $over.Calls.Count | Should -Be 0
         }
+    }
+
+    It 'changes a credential under the lock the ldo CLI does: <Name>' -ForEach $turns {
+        $over = Get-Fake windows
+        $store = Get-Store windows $over
+        $lock = $Case.value.Replace('SERVICE', 'ldo')
+        $store.Save('snow-dev', 'p4ss')
+        $store.Delete('snow-dev') | Should -BeTrue
+        $store.Delete('snow-dev') | Should -BeFalse
+        $over.Calls | Should -BeExactly @("write $lock", "read $lock", "delete $lock", "read $lock", "delete $lock")
+        # Reading needs no turn, and one that fails is given up.
+        $over.Calls.Clear()
+        $store.Load('snow-dev') | Should -Be ''
+        $over.Broken = 'A specified logon session does not exist.'
+        foreach ($call in { $store.Save('snow-dev', 'p4ss') }, { $store.Delete('snow-dev') }, { $store.Load('snow-dev') }) { $null = Get-Failure $call }
+        $over.Calls | Should -BeExactly @('read ', "write $lock", "delete $lock", 'read ')
     }
 }
 
@@ -596,7 +629,20 @@ foreach (`$action in 'SilentlyContinue', 'Ignore') {
 }
 
 Describe 'The real store' -Skip:$noStore {
-    BeforeAll { $script:name = 'test-' + [guid]::NewGuid().ToString('N').Substring(0, 12) }
+    BeforeAll {
+        $script:name = 'test-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
+
+        # Another program that has the lock, and ends without giving it back.
+        function Start-Holder([int]$Seconds) {
+            $start = [System.Diagnostics.ProcessStartInfo]::new([System.Environment]::ProcessPath)
+            $hold = "`$lock = [System.Threading.Mutex]::new(`$false, 'Local\ldo-keychain'); `$lock.WaitOne(); Start-Sleep $Seconds; [System.Environment]::Exit(0)"
+            foreach ($argument in '-NoProfile', '-NonInteractive', '-Command', $hold) { $start.ArgumentList.Add($argument) }
+            $start.RedirectStandardOutput = $true
+            $holder = [System.Diagnostics.Process]::Start($start)
+            if ($holder.StandardOutput.ReadLine() -cne 'True') { throw 'it does not have the lock' }
+            return $holder
+        }
+    }
     AfterEach { Remove-LdoSecret $script:name }
 
     It 'gives back exactly: <Name>' -ForEach $saves {
@@ -619,6 +665,30 @@ Describe 'The real store' -Skip:$noStore {
         Remove-LdoSecret $script:name
         Test-LdoSecret $script:name | Should -BeFalse
         Get-Failure { Get-LdoSecret $script:name } | Should -BeLike 'no secret is saved as*'
+    }
+
+    It 'waits for another program that is changing one, and no longer when that ends' -Skip:(-not $IsWindows) {
+        $holder = Start-Holder -Seconds 2
+        $clock = [System.Diagnostics.Stopwatch]::StartNew()
+        Test-LdoSecret $script:name | Should -BeFalse  # reading does not wait
+        $clock.Elapsed.TotalSeconds | Should -BeLessThan 1
+        Set-LdoSecret $script:name -Secret (ConvertTo-Secure 'p4ss')
+        $clock.Elapsed.TotalSeconds | Should -BeGreaterThan 1.5 -Because 'the other had the lock for two seconds'
+        $clock.Elapsed.TotalSeconds | Should -BeLessThan 9
+        $holder.HasExited | Should -BeTrue
+        Get-LdoSecret $script:name -AsPlainText | Should -BeExactly 'p4ss'
+    }
+
+    It 'does without a lock that nobody gives back' -Skip:(-not $IsWindows) {
+        $holder = Start-Holder -Seconds 60
+        try {
+            $api = [LibreDevOpsHelpers.CredentialManager]::new()
+            $api.TurnWait = 50
+            (Get-Store windows $api).Save($script:name, 'p4ss')
+            $holder.HasExited | Should -BeFalse
+        }
+        finally { $holder.Kill() }
+        Get-LdoSecret $script:name -AsPlainText | Should -BeExactly 'p4ss'
     }
 
     It 'reads one that cmdkey saved, by its name and by its target' -Skip:(-not $IsWindows) {

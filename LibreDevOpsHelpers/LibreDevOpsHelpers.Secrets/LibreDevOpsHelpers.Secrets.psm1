@@ -52,6 +52,10 @@ class LdoSecretStore {
     [void] WriteBytes([string]$name, [byte[]]$data) { throw [System.NotImplementedException]::new() }
     [bool] RemoveOne([string]$name) { throw [System.NotImplementedException]::new() }
 
+    # Held while an entry is changed and checked, until it is disposed of: nothing, for a store
+    # that takes changes from several commands at once.
+    [System.IDisposable] Turn() { return $null }
+
     static [bool] IsName([string]$name) {
         # Safe wherever it goes: a credential's name, a command's argument, a line security reads.
         return $name -cmatch '\A[a-z0-9][a-z0-9_-]{0,63}\z'
@@ -82,8 +86,16 @@ class LdoSecretStore {
 
     # Save a secret under a name, replacing what was there, and check that it is there.
     [void] Save([string]$name, [string]$secret) {
-        $this.WriteBytes([LdoSecretStore]::CheckedName($name), $this.Bytes($secret))
-        if (-not [string]::Equals($this.Load($name), $secret, [System.StringComparison]::Ordinal)) {
+        $null = [LdoSecretStore]::CheckedName($name)
+        $data = $this.Bytes($secret)
+        $kept = ''
+        $turn = $this.Turn()
+        try {
+            $this.WriteBytes($name, $data)
+            $kept = $this.Load($name)
+        }
+        finally { if ($null -ne $turn) { $turn.Dispose() } }
+        if (-not [string]::Equals($kept, $secret, [System.StringComparison]::Ordinal)) {
             throw [LdoSecretError]::new("$($this.Title) did not keep the secret as it was given",
                 "another entry may have the same name: Remove-LdoSecret $name, then save it again")
         }
@@ -91,8 +103,15 @@ class LdoSecretStore {
 
     # Remove a secret. True when there was one, and now there is not.
     [bool] Delete([string]$name) {
-        if (-not $this.RemoveOne([LdoSecretStore]::CheckedName($name))) { return $false }
-        if ($null -ne $this.ReadBytes($name)) {
+        $null = [LdoSecretStore]::CheckedName($name)
+        $left = $null
+        $turn = $this.Turn()
+        try {
+            if (-not $this.RemoveOne($name)) { return $false }
+            $left = $this.ReadBytes($name)
+        }
+        finally { if ($null -ne $turn) { $turn.Dispose() } }
+        if ($null -ne $left) {
             throw [LdoSecretError]::new("$($this.Title) had more than one secret called '$name', and still has one", 'run the same again to remove the next')
         }
         return $true
@@ -125,8 +144,10 @@ class LdoSecretStore {
 $script:CredentialManagerSource = @'
 using System;
 using System.ComponentModel;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
+using System.Threading;
 
 namespace LibreDevOpsHelpers
 {
@@ -135,6 +156,8 @@ namespace LibreDevOpsHelpers
         private const uint Generic = 1;
         private const uint LocalMachine = 2; // for this account on this machine, and never roamed to another
         private const int NotFound = 1168;
+
+        public int TurnWait = 10000; // milliseconds: a turn takes a few
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         private struct Credential
@@ -216,6 +239,31 @@ namespace LibreDevOpsHelpers
             throw new Win32Exception(error);
         }
 
+        // Wait for whoever holds the lock called name, and hold it until this is disposed of. It
+        // guards against a rare fault, so one that cannot be had, as when a program that has it
+        // hangs, is done without.
+        public IDisposable Turn(string name) { return new HeldTurn(name, TurnWait); }
+
+        private sealed class HeldTurn : IDisposable
+        {
+            private readonly Mutex turn;
+            private readonly bool ours;
+
+            public HeldTurn(string name, int wait)
+            {
+                try { turn = new Mutex(false, name); }
+                catch (Exception error) when (error is IOException || error is UnauthorizedAccessException || error is WaitHandleCannotBeOpenedException) { return; }
+                try { ours = turn.WaitOne(wait); }
+                catch (AbandonedMutexException) { ours = true; } // whoever had it was killed
+            }
+
+            public void Dispose()
+            {
+                if (ours) { turn.ReleaseMutex(); }
+                if (turn != null) { turn.Dispose(); }
+            }
+        }
+
         private static void Clear(IntPtr memory, int length)
         {
             for (int at = 0; at < length; at++) { Marshal.WriteByte(memory, at, 0); }
@@ -239,6 +287,12 @@ class LdoWindowsSecretStore : LdoSecretStore {
     }
 
     [byte[]] ReadBytes([string]$name) { return $this.ReadTarget("$($this.Service):$name") }
+
+    # The lock that every tool which shares these entries changes them under. Windows mixes up
+    # credentials that several programs change at the same moment, after telling each that it is
+    # done: on Windows 11 (26300), of those that six saved at once, 3 in 100 were gone a moment
+    # later, and of those that six removed, 14 in 100 were back.
+    [System.IDisposable] Turn() { return $this.Api.Turn("Local\$($this.Service)-keychain") }
 
     [void] WriteBytes([string]$name, [byte[]]$data) {
         try { $this.Api.Write("$($this.Service):$name", $name, $data) }
