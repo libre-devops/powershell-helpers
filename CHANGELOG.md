@@ -9,6 +9,8 @@ All notable changes to LibreDevOpsHelpers are recorded here.
   against its allowed values, as Azure does. They compared the list as a whole, and refused 48 of
   Microsoft's built-in definitions with their own defaults. An empty list of allowed values, which one
   more has, limits nothing.
+- The help of `Get-LdoPimRole` and `Enable-LdoPimRole` lists every Graph permission they need. It left
+  out the ones that read the names of Entra roles and groups.
 
 ## 3.8.1
 

@@ -183,7 +183,9 @@ Disable-LdoPimRole 'Global Reader' -Write
 Azure roles use the Azure CLI's sign-in. Entra roles and groups use the Az context's Graph token,
 which must be a person's and carry the PIM permissions listed in `Get-Help Enable-LdoPimRole -Full`.
 Azure PowerShell's own sign-in may not have them. If so, get a token as yourself through an app
-registration that has, and hand it over:
+registration that has, and hand it over. The Terraform in `ldo`'s
+[deploy/app-registration](https://github.com/libre-devops/ldo-cli/blob/main/deploy/app-registration/README.md)
+makes one, when `pim` is in its `write_areas`:
 
 ```powershell
 Connect-AzAccount -AccountId alice@contoso.example -AccessToken $armToken -MicrosoftGraphAccessToken $graphToken

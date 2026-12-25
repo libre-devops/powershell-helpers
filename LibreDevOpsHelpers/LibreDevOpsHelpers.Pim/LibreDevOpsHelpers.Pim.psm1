@@ -1169,12 +1169,11 @@ function Get-LdoPimRole {
         ScopeId (what -Scope or -DirectoryScope takes, or the group's id) and Settings.
 
     .NOTES
-        Delegated Graph permissions, for Entra roles: RoleEligibilitySchedule.Read.Directory,
-        RoleAssignmentSchedule.ReadWrite.Directory (Graph asks for it even to list requests) and
-        RoleManagementPolicy.Read.Directory. For groups:
-        PrivilegedEligibilitySchedule.Read.AzureADGroup,
-        PrivilegedAssignmentSchedule.ReadWrite.AzureADGroup and
-        RoleManagementPolicy.Read.AzureADGroup.
+        Delegated Graph permissions, for Entra roles: RoleManagement.Read.Directory and
+        RoleAssignmentSchedule.ReadWrite.Directory (Graph asks for it even to list requests). For
+        groups: PrivilegedEligibilitySchedule.Read.AzureADGroup,
+        PrivilegedAssignmentSchedule.ReadWrite.AzureADGroup, RoleManagementPolicy.Read.AzureADGroup
+        and Group.ReadBasic.All (without it a group shows as its id).
     #>
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '',
         Justification = 'How the roles are named is read from $PSBoundParameters.')]
@@ -1330,11 +1329,11 @@ function Enable-LdoPimRole {
         Changes, each a Field with its value From and To.
 
     .NOTES
-        Delegated Graph permissions, for Entra roles: RoleEligibilitySchedule.Read.Directory,
-        RoleAssignmentSchedule.ReadWrite.Directory and RoleManagementPolicy.Read.Directory. For
-        groups: PrivilegedEligibilitySchedule.Read.AzureADGroup,
-        PrivilegedAssignmentSchedule.ReadWrite.AzureADGroup and
-        RoleManagementPolicy.Read.AzureADGroup. An Azure role needs only its eligibility.
+        Delegated Graph permissions, for Entra roles: RoleManagement.Read.Directory and
+        RoleAssignmentSchedule.ReadWrite.Directory. For groups:
+        PrivilegedEligibilitySchedule.Read.AzureADGroup,
+        PrivilegedAssignmentSchedule.ReadWrite.AzureADGroup, RoleManagementPolicy.Read.AzureADGroup
+        and Group.ReadBasic.All, to name one with -Group. An Azure role needs only its eligibility.
     #>
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '',
         Justification = 'How the roles are named is read from $PSBoundParameters.')]
