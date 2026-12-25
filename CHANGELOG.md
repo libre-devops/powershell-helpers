@@ -2,7 +2,7 @@
 
 All notable changes to LibreDevOpsHelpers are recorded here.
 
-## Unreleased
+## 3.8.2
 
 ### Fixed
 - `Test-LdoAzurePolicyDefinition` and `Invoke-LdoAzurePolicyTest` check each item of a list parameter
